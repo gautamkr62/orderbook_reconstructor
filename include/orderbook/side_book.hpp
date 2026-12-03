@@ -20,6 +20,9 @@ enum class Side { Bid, Ask };
 template <Side S>
 class SideBook {
 public:
+
+
+// What is the purpose of Window, here? 
     struct Window {
         int64_t base_tick = 0;
         size_t  size      = 0;
@@ -30,7 +33,7 @@ public:
 
     // Hysteresis: keep 10 % margin around the active range on each side,
     // plus a fixed 1 000-tick floor so tiny books still get breathing room.
-    static constexpr double HYSTERESIS_MARGIN_RATIO = 0.10;
+    static constexpr double HYSTERESIS_MARGIN_RATIO = 0.30;
 
     // Uninitialized-use guard: all members have safe defaults.
     SideBook() = default;
@@ -41,9 +44,18 @@ public:
     // Fast bulk-load for snapshot apply.
     // Sizes the window exactly from the data, writes all levels directly,
     // then recalcs bounds and best once. Zero recenters, one allocation.
-    void applySnapshot(const std::pair<int64_t, uint64_t>* data, size_t count);
+    // [band_lo, band_hi]: extra range the window must cover (e.g. the band
+    // the depth filter accepts), so ordinary updates never force a recenter.
+    // -1 = no extra range on that end.
+    void applySnapshot(const std::pair<int64_t, uint64_t>* data, size_t count,
+                       int64_t band_lo = -1, int64_t band_hi = -1);
 
-    int64_t       bestAbsTick() const { return best_abs_tick; }
+    int64_t       bestAbsTick() const {     
+        if constexpr (S == Side::Bid)
+            return max_abs_tick;
+        else
+            return min_abs_tick;
+    }
     const Window& getWindow()   const { return window; }
 
     bool isInBounds    (int64_t abs_tick) const;
@@ -60,6 +72,8 @@ public:
 
     // recenter is public so callers can force a manual rebalance if needed.
     void recenter(int64_t abs_tick, bool include_abs_tick = true);
+    void prepareRange(int64_t lo, int64_t hi);
+    void rebuildWindow(int64_t lo, int64_t hi);
     void setBestTick(int64_t tick) { best_abs_tick = tick; }
 
 private:
@@ -68,8 +82,23 @@ private:
     int64_t min_abs_tick  = -1;   // FIX: explicit initialiser (was uninitialized)
     int64_t max_abs_tick  = -1;   // FIX: explicit initialiser (was uninitialized)
 
-    int64_t findBestRelative() const;
+    // Smallest window this side ever allocates (the configured window_size
+    // passed to init()). applySnapshot() never goes below it.
+    size_t min_window_size_ = 0;
 
+    // Zero every active level, bitmap word and summary word in O(active),
+    // walking the summary instead of the whole window.
+    void clearActive();
+
+    int64_t findBestRelative() const;
+    int64_t findMinRelative() const;
+    int64_t findMaxRelative() const;
+    // Nearest active slot at/after (at/before) rel. The summary bitmap (one bit
+    // per non-empty bitmap word) skips empty regions 4096 ticks at a time, so
+    // cost ~ distance in summary words, not window size.
+    int64_t findNextRelative(int64_t rel) const;
+    int64_t findPrevRelative(int64_t rel) const;
+    
     // FIX: single canonical helper for bitmap word count.
     // (size + 63) / 64  is the correct ceiling division.
     // The old init() used (size >> 6) + 1, which allocates one extra word for
@@ -89,6 +118,7 @@ void SideBook<S>::init(int64_t mid_tick, size_t window_size) {
         window_size = 2000;
     }
 
+    min_window_size_ = window_size;
     window.size      = window_size;
     window.base_tick = mid_tick - static_cast<int64_t>(window_size / 2);
     if (window.base_tick < 0) window.base_tick = 0;
@@ -102,11 +132,13 @@ void SideBook<S>::init(int64_t mid_tick, size_t window_size) {
     min_abs_tick  = -1;
     max_abs_tick  = -1;
 
+    // std::cout<<"init mid "<<mid_tick<<" size "<<window.size<<" base "<<window.base_tick<<"\n";
+
     // SB_LOG("init mid=%lld size=%zu base=%lld",
     //        (long long)mid_tick,
     //        window.size,
     //        (long long)window.base_tick);
-}
+};
 
 // ---------------------------------------------------------------------------
 
@@ -114,7 +146,7 @@ template<Side S>
 bool SideBook<S>::isInBounds(int64_t abs_tick) const {
     const int64_t rel = abs_tick - window.base_tick;
     return rel >= 0 && rel < static_cast<int64_t>(window.size);
-}
+};
 
 // ---------------------------------------------------------------------------
 
@@ -135,417 +167,464 @@ bool SideBook<S>::shouldRecenter(int64_t abs_tick) const {
     const int64_t required_size = active_range + 2 * margin + 1;
 
     return required_size > static_cast<int64_t>(window.size);
-}
+};
 
 // ---------------------------------------------------------------------------
 
 template<Side S>
 int64_t SideBook<S>::findBestRelative() const {
-    if constexpr (S == Side::Bid) {
-        for (int w = static_cast<int>(window.bitmap.size()) - 1; w >= 0; --w) {
-            const uint64_t word = window.bitmap[static_cast<size_t>(w)];
-            if (word != 0)
-                return (static_cast<int64_t>(w) << 6) + (63 - __builtin_clzll(word));
-        }
-    } else {
-        for (size_t w = 0; w < window.bitmap.size(); ++w) {
-            const uint64_t word = window.bitmap[w];
-            if (word != 0)
-                return (static_cast<int64_t>(w) << 6) + __builtin_ctzll(word);
-        }
-    }
-    return -1;
+    if constexpr (S == Side::Bid)
+        return findMaxRelative();
+    else
+        return findMinRelative();
+
+}
+
+
+template<Side S>
+int64_t SideBook<S>::findMinRelative() const {
+    return findNextRelative(0);
 }
 
 template<Side S>
-int64_t SideBook<S>::findBestRelativeFromHint(int64_t rel_hint) const {
-    const int64_t word_idx = rel_hint >> 6;
-    const int bit = static_cast<int>(rel_hint & 63);
+int64_t SideBook<S>::findMaxRelative() const {
+    return findPrevRelative(static_cast<int64_t>(window.size) - 1);
+}
 
-    if constexpr (S == Side::Bid) {
+template<Side S>
+int64_t SideBook<S>::findNextRelative(int64_t rel) const {
+    if (rel < 0)
+        rel = 0;
+    if (rel >= static_cast<int64_t>(window.size))
+        return -1;
 
-        // New best must be BELOW the deleted level.
-        for (int64_t w = word_idx; w >= 0; --w) {
-            uint64_t word = window.bitmap[static_cast<size_t>(w)];
+    // Rest of rel's own word.
+    const size_t w = static_cast<size_t>(rel) >> 6u;
+    const uint64_t word = window.bitmap[w] & (~0ULL << (rel & 63));
+    if (word != 0)
+        return (static_cast<int64_t>(w) << 6) + __builtin_ctzll(word);
 
-            if (w == word_idx) {
-                word &= (bit == 0)
-                    ? 0ULL
-                    : ((1ULL << bit) - 1ULL);
-            }
+    // Following words, located through the summary.
+    const size_t next_w = w + 1;
+    if (next_w >= window.bitmap.size())
+        return -1;
 
-            if (word != 0) {
-                return (w << 6) +
-                       (63 - __builtin_clzll(word));
-            }
-        }
-
-    } else {
-
-        // New best must be ABOVE the deleted level.
-        for (int64_t w = word_idx;
-             w < static_cast<int64_t>(window.bitmap.size());
-             ++w) {
-
-            uint64_t word = window.bitmap[static_cast<size_t>(w)];
-
-            if (w == word_idx) {
-                if (bit == 63)
-                    word = 0;
-                else
-                    word &= ~((1ULL << (bit + 1)) - 1ULL);
-            }
-
-            if (word != 0) {
-                return (w << 6) +
-                       __builtin_ctzll(word);
-            }
-        }
+    size_t sw = next_w >> 6u;
+    uint64_t sword = window.summary[sw] & (~0ULL << (next_w & 63u));
+    while (sword == 0) {
+        if (++sw >= window.summary.size())
+            return -1;
+        sword = window.summary[sw];
     }
 
-    return -1;
+    const size_t bw = (sw << 6u) + static_cast<size_t>(__builtin_ctzll(sword));
+    return (static_cast<int64_t>(bw) << 6) + __builtin_ctzll(window.bitmap[bw]);
 }
 
 template<Side S>
-void SideBook<S>::recalcBestFrom(int64_t abs_tick) {
-    const int64_t rel_hint =
-        abs_tick - window.base_tick;
+int64_t SideBook<S>::findPrevRelative(int64_t rel) const {
+    if (rel >= static_cast<int64_t>(window.size))
+        rel = static_cast<int64_t>(window.size) - 1;
+    if (rel < 0)
+        return -1;
 
-    const int64_t rel_idx =
-        findBestRelativeFromHint(rel_hint);
+    // Bits at/below rel in its own word.
+    const size_t w = static_cast<size_t>(rel) >> 6u;
+    const unsigned b = static_cast<unsigned>(rel & 63);
+    const uint64_t keep = (b == 63) ? ~0ULL : ((1ULL << (b + 1)) - 1);
+    const uint64_t word = window.bitmap[w] & keep;
+    if (word != 0)
+        return (static_cast<int64_t>(w) << 6) + (63 - __builtin_clzll(word));
 
-    best_abs_tick =
-        (rel_idx != -1)
-            ? window.base_tick + rel_idx
-            : -1;
+    // Preceding words, located through the summary.
+    if (w == 0)
+        return -1;
+    const size_t prev_w = w - 1;
+
+    size_t sw = prev_w >> 6u;
+    const unsigned sb = static_cast<unsigned>(prev_w & 63u);
+    uint64_t sword = window.summary[sw] & ((sb == 63) ? ~0ULL : ((1ULL << (sb + 1)) - 1));
+    while (sword == 0) {
+        if (sw == 0)
+            return -1;
+        sword = window.summary[--sw];
+    }
+
+    const size_t bw = (sw << 6u) + static_cast<size_t>(63 - __builtin_clzll(sword));
+    return (static_cast<int64_t>(bw) << 6) + (63 - __builtin_clzll(window.bitmap[bw]));
 }
+
+
+// template<Side S>
+// int64_t SideBook<S>::findBestRelativeFromHint(int64_t rel_hint) const {
+//     const int64_t word_idx = rel_hint >> 6;
+//     const int bit = static_cast<int>(rel_hint & 63);
+
+//     if constexpr (S == Side::Bid) {
+
+//         // New best must be BELOW the deleted level.
+//         for (int64_t w = word_idx; w >= 0; --w) {
+//             uint64_t word = window.bitmap[static_cast<size_t>(w)];
+
+//             if (w == word_idx) {
+//                 word &= (bit == 0)
+//                     ? 0ULL
+//                     : ((1ULL << bit) - 1ULL);
+//             }
+
+//             if (word != 0) {
+//                 return (w << 6) +
+//                        (63 - __builtin_clzll(word));
+//             }
+//         }
+
+//     } else {
+
+//         // New best must be ABOVE the deleted level.
+//         for (int64_t w = word_idx;
+//              w < static_cast<int64_t>(window.bitmap.size());
+//              ++w) {
+
+//             uint64_t word = window.bitmap[static_cast<size_t>(w)];
+
+//             if (w == word_idx) {
+//                 if (bit == 63)
+//                     word = 0;
+//                 else
+//                     word &= ~((1ULL << (bit + 1)) - 1ULL);
+//             }
+
+//             if (word != 0) {
+//                 return (w << 6) +
+//                        __builtin_ctzll(word);
+//             }
+//         }
+//     }
+
+//     return -1;
+// }
+
+// template<Side S>
+// void SideBook<S>::recalcBestFrom(int64_t abs_tick) {
+//     const int64_t rel_hint =
+//         abs_tick - window.base_tick;
+
+//     const int64_t rel_idx =
+//         findBestRelativeFromHint(rel_hint);
+
+//     best_abs_tick =
+//         (rel_idx != -1)
+//             ? window.base_tick + rel_idx
+//             : -1;
+// }
 
 // ---------------------------------------------------------------------------
-
 template<Side S>
-void SideBook<S>::recalcBest() {
+inline void SideBook<S>::updateLevel(int64_t abs_tick, uint64_t quantity)
+{
+    const int64_t rel = abs_tick - window.base_tick;
 
-    // std::cout<<"recalcBest is called\n"; 
-
-    const int64_t rel = findBestRelative();
-    best_abs_tick = (rel != -1) ? (window.base_tick + rel) : -1;
-}
-
-// ---------------------------------------------------------------------------
-
-template<Side S>
-void SideBook<S>::updateLevel(int64_t abs_tick, uint64_t quantity) {
-    // Deletion for a tick that was never in the window: nothing to do.
-    if (quantity == 0 && !isInBounds(abs_tick)) {
-        // SB_LOG("updateLevel: delete tick=%lld ignored (out of window)",
-        //        (long long)abs_tick);
+    // This should be impossible for positive-quantity updates because
+    // applyDelta() prepared the complete delta range beforehand.
+    //
+    // Out-of-window deletions are simply ignored.
+    if (static_cast<uint64_t>(rel) >= window.size) {
         return;
     }
 
-    // Expand / recenter if the tick falls outside or the window is too small.
-    if (!isInBounds(abs_tick) || shouldRecenter(abs_tick)) {
-        // recenter(abs_tick, quantity > 0);   // <-- you can re-enable if needed
+    const size_t idx  = static_cast<size_t>(rel);
+    const size_t word = idx >> 6u;
+    const uint64_t mask = 1ULL << (idx & 63u);
 
-        // After recenter the tick MUST be in bounds for insertions.
-        // For deletions with no active levels, recenter is a no-op and the
-        // tick is legitimately absent — nothing to erase.
-        if (!isInBounds(abs_tick)) {
-            SB_LOG("updateLevel: tick=%lld still out of bounds after recenter "
-                   "(quantity=%llu); dropping",
-                   (long long)abs_tick, (unsigned long long)quantity);
-            return;
-        }
-    }
+    PriceLevel& level = window.levels[idx];
 
-    const int64_t rel_idx = abs_tick - window.base_tick;
-    if (rel_idx < 0 || rel_idx >= static_cast<int64_t>(window.size)) {
-        // SB_LOG("updateLevel: unexpected rel_idx=%lld for tick=%lld; BUG",
-        //        (long long)rel_idx, (long long)abs_tick);
-        return;
-    }
-
-    PriceLevel& level    = window.levels[static_cast<size_t>(rel_idx)];
     const bool was_active = (level.quantity != 0);
-    level.quantity        = quantity;
 
-    const uint64_t mask = 1ULL << (static_cast<size_t>(rel_idx) & 63u);
-    const size_t   word = static_cast<size_t>(rel_idx) >> 6u;
+    // ------------------------------------------------------------------
+    // INSERT / UPDATE
+    // ------------------------------------------------------------------
+    if (quantity != 0) {
+        level.quantity = quantity;
 
-    if (quantity == 0) {
-        // ---- Deletion -------------------------------------------------------
-        window.bitmap[word] &= ~mask;
+        // Existing level: nothing else to do.
+        if (was_active)
+            return;
+        // New active level.
+        window.bitmap[word] |= mask;
+        window.summary[word >> 6] |= 1ULL << (word & 63);
 
-        // Update summary bitmap
-        if (window.bitmap[word] == 0) {
-            window.summary[word >> 6] &= ~(1ULL << (word & 63));
-        }
-
-        if (was_active) {
-            if (abs_tick == min_abs_tick || abs_tick == max_abs_tick) {
-                recalcBoundsFrom(abs_tick);   // now uses summary
-            }
-
-            if (abs_tick == best_abs_tick)
-                recalcBestFrom(abs_tick);
-        }
-    } else {
-        // ---- Insertion / update ---------------------------------------------
-        if (!was_active) {
-            window.bitmap[word] |= mask;
-
-            // Update summary bitmap
-            window.summary[word >> 6] |= (1ULL << (word & 63));
-
-            if (min_abs_tick == -1) {
-                min_abs_tick = abs_tick;
-                max_abs_tick = abs_tick;
-            } else {
-                if (abs_tick < min_abs_tick) min_abs_tick = abs_tick;
-                if (abs_tick > max_abs_tick) max_abs_tick = abs_tick;
-            }
-        }
-
-        if constexpr (S == Side::Bid) {
-            if (best_abs_tick == -1 || abs_tick > best_abs_tick)
-                best_abs_tick = abs_tick;
+        if (min_abs_tick == -1) {
+            min_abs_tick = abs_tick;
+            max_abs_tick = abs_tick;
         } else {
-            if (best_abs_tick == -1 || abs_tick < best_abs_tick)
-                best_abs_tick = abs_tick;
+            min_abs_tick = std::min(min_abs_tick, abs_tick);
+            max_abs_tick = std::max(max_abs_tick, abs_tick);
         }
+        best_abs_tick = bestAbsTick();
+
+        return;
     }
+
+    // ------------------------------------------------------------------
+    // DELETE
+    // ------------------------------------------------------------------
+    if (!was_active)
+        return;
+
+    level.quantity = 0;
+    window.bitmap[word] &= ~mask;
+    if (window.bitmap[word] == 0)
+        window.summary[word >> 6] &= ~(1ULL << (word & 63));
+
+    // Only deleting an endpoint moves a bound; search inward from it.
+    if (abs_tick == min_abs_tick) {
+        const int64_t r = findNextRelative(rel + 1);
+        min_abs_tick = (r == -1) ? -1 : window.base_tick + r;
+    }
+    if (abs_tick == max_abs_tick) {
+        const int64_t r = findPrevRelative(rel - 1);
+        max_abs_tick = (r == -1) ? -1 : window.base_tick + r;
+    }
+    if (min_abs_tick == -1 || max_abs_tick == -1)
+        min_abs_tick = max_abs_tick = -1;
+    best_abs_tick = bestAbsTick();
 }
-
-
 // ---------------------------------------------------------------------------
 
 template<Side S>
-void SideBook<S>::recenter(int64_t abs_tick, bool include_abs_tick) {
+void SideBook<S>::prepareRange(int64_t required_lo, int64_t required_hi)
+{
+    // Caller should pass a valid range.
 
-    std::cout<<"recenter is called\n"; 
-    int64_t lo = min_abs_tick;
-    int64_t hi = max_abs_tick;
+    // std::cout<<"prepareRange: required_lo="<<required_lo<<" required_hi="<<required_hi<<"\n";
 
-    if (lo == -1 || hi == -1) {
-        // No active levels yet.
-        if (!include_abs_tick) {
-            // Deletion with empty book — nothing to recenter.
-            // SB_LOG("recenter: empty book, deletion tick=%lld; skipping",
-            //        (long long)abs_tick);
-            return;
-        }
-        lo = hi = abs_tick;
-    } else if (include_abs_tick) {
-        if (abs_tick < lo) lo = abs_tick;
-        if (abs_tick > hi) hi = abs_tick;
+    if (required_lo > required_hi)
+        std::swap(required_lo, required_hi);
+
+    // If the existing window already contains the entire required range,
+    // nothing needs to be done.
+    const int64_t window_end =
+        window.base_tick + static_cast<int64_t>(window.size);
+
+    if (window.size != 0 &&
+        required_lo >= window.base_tick &&
+        required_hi < window_end) [[likely]] {
+        return;
+    }
+    rebuildWindow(required_lo, required_hi);
+}
+
+// Out-of-line slow path: keeps prepareRange()'s fast check small enough to inline.
+template<Side S>
+[[gnu::noinline, gnu::cold]] void SideBook<S>::rebuildWindow(int64_t required_lo, int64_t required_hi)
+{
+    // SB_LOG("prepareRange: recenter lo=%lld hi=%lld", (long long)required_lo, (long long)required_hi);
+
+    // ---------------------------------------------------------------
+    // Build the complete range that must survive the recenter:
+    //
+    //   existing active levels
+    //             +
+    //   levels required by this delta
+    // ---------------------------------------------------------------
+    int64_t lo = required_lo;
+    int64_t hi = required_hi;
+
+    if (min_abs_tick != -1) {
+        lo = std::min(lo, min_abs_tick);
+        hi = std::max(hi, max_abs_tick);
     }
 
     const int64_t active_range = hi - lo;
+
     const int64_t margin =
-        static_cast<int64_t>(static_cast<double>(active_range) * HYSTERESIS_MARGIN_RATIO)
-        + 1000;
-    const int64_t required_size = active_range + 2 * margin + 1;
-    const int64_t doubled_size  = static_cast<int64_t>(window.size) * 2;
-    int64_t       new_size      = std::max(doubled_size, required_size);
+        static_cast<int64_t>(
+            static_cast<double>(active_range) *
+            HYSTERESIS_MARGIN_RATIO
+        ) + 10'000;
 
-    if (new_size > 100'000'000LL) {
-        // SB_LOG("recenter: new_size=%lld exceeds 100M limit; throwing",
-        //        (long long)new_size);
-        throw std::runtime_error("Recenter window size explosion");
-    }
+    // Never shrink below the configured window: the next snapshot would have
+    // to reallocate it on the owning shard.
+    const int64_t MIN_WINDOW_SIZE = std::max<int64_t>(1'000'000, static_cast<int64_t>(min_window_size_));
 
-    // Center the new window on the midpoint of the active range.
-    const int64_t active_mid = lo + (hi - lo) / 2;
-    int64_t       new_base   = active_mid - new_size / 2;
-    if (new_base < 0) new_base = 0;
+    const int64_t new_size =
+        std::max(
+            active_range + 2 * margin + 1,
+            MIN_WINDOW_SIZE
+        );
 
-    // FIX: after the clamp, verify abs_tick (if being included) still fits.
-    // If the base was clamped upward and abs_tick is large, the tick could
-    // fall beyond new_base + new_size.  Extend new_size to cover it.
-    if (include_abs_tick) {
-        const int64_t needed = abs_tick - new_base + 1;
-        if (needed > new_size) {
-            // SB_LOG("recenter: extending new_size %lld -> %lld to cover tick=%lld after base clamp",
-            //        (long long)new_size, (long long)needed, (long long)abs_tick);
-            new_size = needed;
+    // Put the active range roughly in the middle of the window.
+    const int64_t new_base =
+        std::max<int64_t>(0, lo - margin);
 
-            // Re-check the hard limit after the extension.
-            if (new_size > 100'000'000LL) {
-                // SB_LOG("recenter: extended new_size=%lld exceeds 100M limit; throwing",
-                //        (long long)new_size);
-                throw std::runtime_error("Recenter window size explosion");
-            }
+    Window new_window;
+
+    new_window.base_tick = new_base;
+    new_window.size      = static_cast<size_t>(new_size);
+
+    new_window.levels.assign(
+        new_window.size,
+        PriceLevel{}
+    );
+
+    new_window.bitmap.assign(
+        bitmapWords(new_window.size),
+        0ULL
+    );
+    new_window.summary.assign((new_window.bitmap.size() + 63) / 64, 0ULL);
+
+    // ---------------------------------------------------------------
+    // Copy existing active levels into the new coordinate system.
+    // ---------------------------------------------------------------
+    for (size_t w = 0; w < window.bitmap.size(); ++w) {
+        uint64_t bits = window.bitmap[w];
+
+        while (bits != 0) {
+            const unsigned bit = __builtin_ctzll(bits);
+            bits &= bits - 1;
+
+            const size_t old_idx =
+                (w << 6u) + static_cast<size_t>(bit);
+
+            if (old_idx >= window.levels.size())
+                continue;
+
+            const int64_t abs_tick =
+                window.base_tick +
+                static_cast<int64_t>(old_idx);
+
+            const int64_t new_rel =
+                abs_tick - new_window.base_tick;
+
+            // This should never happen because [lo, hi] contains
+            // the entire existing active range.
+            if (new_rel < 0 ||
+                new_rel >= static_cast<int64_t>(new_window.size))
+                continue;
+
+            const size_t new_idx =
+                static_cast<size_t>(new_rel);
+
+            new_window.levels[new_idx] = window.levels[old_idx];
+
+            const size_t new_word = new_idx >> 6u;
+
+            new_window.bitmap[new_word] |=
+                1ULL << (new_idx & 63u);
+            new_window.summary[new_word >> 6] |=
+                1ULL << (new_word & 63u);
         }
     }
+    window = std::move(new_window);
+};
 
-    // SB_LOG("recenter: old_base=%lld old_size=%zu -> new_base=%lld new_size=%lld "
-    //        "(active=[%lld,%lld] include_tick=%d tick=%lld)",
-    //        (long long)window.base_tick, window.size,
-    //        (long long)new_base, (long long)new_size,
-    //        (long long)lo, (long long)hi,
-    //        (int)include_abs_tick, (long long)abs_tick);
-
-    // ------------------------------------------------------------------
-    // Build the new window in-place.
-    // ------------------------------------------------------------------
-    Window old_window = std::move(window);   // O(1): just moves the vectors
-
-    window.base_tick = new_base;
-    window.size      = static_cast<size_t>(new_size);
-    window.levels.assign(window.size, PriceLevel{});                 // FIX: assign (not construct) so capacity is reused where possible
-    window.bitmap.assign(bitmapWords(window.size), 0ULL);            // FIX: bitmapWords() used consistently
-    window.summary.assign((window.bitmap.size() + 63) / 64, 0ULL);   // rebuilt below with the bitmap
-
-    // Copy only the active levels from the old window using the bitmap.
-    for (size_t w = 0; w < old_window.bitmap.size(); ++w) {
-        uint64_t word = old_window.bitmap[w];
-        while (word) {
-            const int    bit     = __builtin_ctzll(word);
-            const size_t old_idx = (w << 6u) + static_cast<size_t>(bit);
-            word &= word - 1;  // clear lowest set bit
-
-            if (old_idx >= old_window.levels.size())
-                continue;  // stale padding bit — skip
-
-            const int64_t tick    = old_window.base_tick + static_cast<int64_t>(old_idx);
-            const int64_t new_idx = tick - window.base_tick;
-
-            if (new_idx < 0 || new_idx >= static_cast<int64_t>(window.size))
-                continue;  // tick fell outside new window (shouldn't happen for active data)
-
-            const size_t ni = static_cast<size_t>(new_idx);
-            window.levels[ni]          = old_window.levels[old_idx];
-            window.bitmap[ni >> 6u]   |= 1ULL << (ni & 63u);
-            window.summary[ni >> 12u] |= 1ULL << ((ni >> 6u) & 63u);
-        }
-    }
-
-    // Recompute derived state from the freshly built bitmap.
-    // Order: bounds first, then best (best doesn't depend on bounds,
-    // but keeping bounds fresh is good hygiene for any future change).
-    recalcBounds();
-    recalcBest();
-}
 
 // ---------------------------------------------------------------------------
 template<Side S>
-void SideBook<S>::recalcBounds() {
-    // This full-edge scan is now only called from applySnapshot / recenter.
-    // Live path uses recalcBoundsFrom() below.
-    min_abs_tick = -1;
-    max_abs_tick = -1;
+void SideBook<S>::recalcBounds()
+{
+    const int64_t lo = findMinRelative();
+    const int64_t hi = findMaxRelative();
 
-    for (size_t w = 0; w < window.bitmap.size(); ++w) {
-        const uint64_t word = window.bitmap[w];
-        if (word == 0) continue;
-        const size_t idx = (w << 6u) + static_cast<size_t>(__builtin_ctzll(word));
-        if (idx < window.levels.size())
-            min_abs_tick = window.base_tick + static_cast<int64_t>(idx);
-        break;
-    }
-    for (int w = static_cast<int>(window.bitmap.size()) - 1; w >= 0; --w) {
-        const uint64_t word = window.bitmap[static_cast<size_t>(w)];
-        if (word == 0) continue;
-        const size_t idx = (static_cast<size_t>(w) << 6u)
-                         + static_cast<size_t>(63 - __builtin_clzll(word));
-        if (idx < window.levels.size())
-            max_abs_tick = window.base_tick + static_cast<int64_t>(idx);
-        break;
-    }
+    min_abs_tick = (lo == -1) ? -1 : window.base_tick + lo;
+    max_abs_tick = (hi == -1) ? -1 : window.base_tick + hi;
+    best_abs_tick = bestAbsTick();
 }
+
 
 // New: scan inward from the deleted endpoint only.
-template<Side S>
-void SideBook<S>::recalcBoundsFrom(int64_t abs_tick) {
-    const int64_t rel = abs_tick - window.base_tick;
-    if (rel < 0 || rel >= static_cast<int64_t>(window.size)) return;
+// template<Side S>
+// void SideBook<S>::recalcBoundsFrom(int64_t abs_tick) {
+//     const int64_t rel = abs_tick - window.base_tick;
+//     if (rel < 0 || rel >= static_cast<int64_t>(window.size)) return;
 
-    const bool was_min = (abs_tick == min_abs_tick);
-    const bool was_max = (abs_tick == max_abs_tick);
+//     const bool was_min = (abs_tick == min_abs_tick);
+//     const bool was_max = (abs_tick == max_abs_tick);
 
-    const size_t deleted_word = static_cast<size_t>(rel) >> 6u;
-    const int    deleted_bit  = static_cast<int>(rel & 63);
+//     const size_t deleted_word = static_cast<size_t>(rel) >> 6u;
+//     const int    deleted_bit  = static_cast<int>(rel & 63);
 
-    if (was_min) {
-        min_abs_tick = -1;
+//     if (was_min) {
+//         min_abs_tick = -1;
 
-        // --- Step 1: finish scanning the deleted word itself (cheap, same as before) ---
-        {
-            uint64_t word = window.bitmap[deleted_word];
-            word &= (deleted_bit == 63) ? 0ULL : ~((1ULL << (deleted_bit + 1)) - 1ULL);
-            if (word != 0) {
-                const size_t idx = (deleted_word << 6u) + static_cast<size_t>(__builtin_ctzll(word));
-                if (idx < window.size)
-                    min_abs_tick = window.base_tick + static_cast<int64_t>(idx);
-            }
-        }
+//         // --- Step 1: finish scanning the deleted word itself (cheap, same as before) ---
+//         {
+//             uint64_t word = window.bitmap[deleted_word];
+//             word &= (deleted_bit == 63) ? 0ULL : ~((1ULL << (deleted_bit + 1)) - 1ULL);
+//             if (word != 0) {
+//                 const size_t idx = (deleted_word << 6u) + static_cast<size_t>(__builtin_ctzll(word));
+//                 if (idx < window.size)
+//                     min_abs_tick = window.base_tick + static_cast<int64_t>(idx);
+//             }
+//         }
 
-        // --- Step 2: if nothing left in that word, use the summary to jump forward ---
-        if (min_abs_tick == -1) {
-            size_t sw = (deleted_word + 1) >> 6u;      // summary word covering the next bitmap word
-            const int start_sbit = static_cast<int>((deleted_word + 1) & 63);
-            const size_t summary_words = window.summary.size();
+//         // --- Step 2: if nothing left in that word, use the summary to jump forward ---
+//         if (min_abs_tick == -1) {
+//             size_t sw = (deleted_word + 1) >> 6u;      // summary word covering the next bitmap word
+//             const int start_sbit = static_cast<int>((deleted_word + 1) & 63);
+//             const size_t summary_words = window.summary.size();
 
-            uint64_t sword = (sw < summary_words)
-                ? (window.summary[sw] & (start_sbit == 0 ? ~0ULL : (~0ULL << start_sbit)))
-                : 0ULL;
+//             uint64_t sword = (sw < summary_words)
+//                 ? (window.summary[sw] & (start_sbit == 0 ? ~0ULL : (~0ULL << start_sbit)))
+//                 : 0ULL;
 
-            while (sword == 0 && ++sw < summary_words)
-                sword = window.summary[sw];
+//             while (sword == 0 && ++sw < summary_words)
+//                 sword = window.summary[sw];
 
-            if (sword != 0) {
-                const size_t word_idx = (sw << 6u) + static_cast<size_t>(__builtin_ctzll(sword));
-                if (word_idx < window.bitmap.size()) {
-                    uint64_t word = window.bitmap[word_idx];
-                    if (word != 0) {
-                        const size_t idx = (word_idx << 6u) + static_cast<size_t>(__builtin_ctzll(word));
-                        if (idx < window.size)
-                            min_abs_tick = window.base_tick + static_cast<int64_t>(idx);
-                    }
-                }
-            }
-        }
-    }
+//             if (sword != 0) {
+//                 const size_t word_idx = (sw << 6u) + static_cast<size_t>(__builtin_ctzll(sword));
+//                 if (word_idx < window.bitmap.size()) {
+//                     uint64_t word = window.bitmap[word_idx];
+//                     if (word != 0) {
+//                         const size_t idx = (word_idx << 6u) + static_cast<size_t>(__builtin_ctzll(word));
+//                         if (idx < window.size)
+//                             min_abs_tick = window.base_tick + static_cast<int64_t>(idx);
+//                     }
+//                 }
+//             }
+//         }
+//     }
 
-    if (was_max) {
-        max_abs_tick = -1;
+//     if (was_max) {
+//         max_abs_tick = -1;
 
-        // --- Step 1: finish scanning the deleted word itself ---
-        {
-            uint64_t word = window.bitmap[deleted_word];
-            word &= (deleted_bit == 0) ? 0ULL : ((1ULL << deleted_bit) - 1ULL);
-            if (word != 0) {
-                const size_t idx = (deleted_word << 6u) + static_cast<size_t>(63 - __builtin_clzll(word));
-                if (idx < window.size)
-                    max_abs_tick = window.base_tick + static_cast<int64_t>(idx);
-            }
-        }
+//         // --- Step 1: finish scanning the deleted word itself ---
+//         {
+//             uint64_t word = window.bitmap[deleted_word];
+//             word &= (deleted_bit == 0) ? 0ULL : ((1ULL << deleted_bit) - 1ULL);
+//             if (word != 0) {
+//                 const size_t idx = (deleted_word << 6u) + static_cast<size_t>(63 - __builtin_clzll(word));
+//                 if (idx < window.size)
+//                     max_abs_tick = window.base_tick + static_cast<int64_t>(idx);
+//             }
+//         }
 
-        // --- Step 2: use the summary to jump backward ---
-        if (max_abs_tick == -1 && deleted_word > 0) {
-            int64_t sw = static_cast<int64_t>(deleted_word - 1) >> 6;
-            const int start_sbit = static_cast<int>((deleted_word - 1) & 63);
+//         // --- Step 2: use the summary to jump backward ---
+//         if (max_abs_tick == -1 && deleted_word > 0) {
+//             int64_t sw = static_cast<int64_t>(deleted_word - 1) >> 6;
+//             const int start_sbit = static_cast<int>((deleted_word - 1) & 63);
 
-            uint64_t sword = window.summary[static_cast<size_t>(sw)]
-                              & ((start_sbit == 63) ? ~0ULL : ((1ULL << (start_sbit + 1)) - 1ULL));
+//             uint64_t sword = window.summary[static_cast<size_t>(sw)]
+//                               & ((start_sbit == 63) ? ~0ULL : ((1ULL << (start_sbit + 1)) - 1ULL));
 
-            while (sword == 0 && --sw >= 0)
-                sword = window.summary[static_cast<size_t>(sw)];
+//             while (sword == 0 && --sw >= 0)
+//                 sword = window.summary[static_cast<size_t>(sw)];
 
-            if (sword != 0) {
-                const size_t word_idx = (static_cast<size_t>(sw) << 6u)
-                                       + static_cast<size_t>(63 - __builtin_clzll(sword));
-                if (word_idx < window.bitmap.size()) {
-                    uint64_t word = window.bitmap[word_idx];
-                    if (word != 0) {
-                        const size_t idx = (word_idx << 6u) + static_cast<size_t>(63 - __builtin_clzll(word));
-                        if (idx < window.size)
-                            max_abs_tick = window.base_tick + static_cast<int64_t>(idx);
-                    }
-                }
-            }
-        }
-    }
-}
+//             if (sword != 0) {
+//                 const size_t word_idx = (static_cast<size_t>(sw) << 6u)
+//                                        + static_cast<size_t>(63 - __builtin_clzll(sword));
+//                 if (word_idx < window.bitmap.size()) {
+//                     uint64_t word = window.bitmap[word_idx];
+//                     if (word != 0) {
+//                         const size_t idx = (word_idx << 6u) + static_cast<size_t>(63 - __builtin_clzll(word));
+//                         if (idx < window.size)
+//                             max_abs_tick = window.base_tick + static_cast<int64_t>(idx);
+//                     }
+//                 }
+//             }
+//         }
+//     }
+// };
 // ---------------------------------------------------------------------------
 
 template<Side S>
@@ -562,101 +641,117 @@ std::vector<int64_t> SideBook<S>::activeTicks() const {
     }
     std::sort(ticks.begin(), ticks.end());
     return ticks;
-}
+};
 
 // ---------------------------------------------------------------------------
 
 template<Side S>
-void SideBook<S>::applySnapshot(const std::pair<int64_t, uint64_t>* data, size_t count) {
-    // Helper: clear only active slots using summary to skip empty words.
-    // This is O(active_words + active_levels), not O(window_words).
-    auto clearActive = [this]() {
-        for (size_t sw = 0; sw < window.summary.size(); ++sw) {
-            uint64_t sword = window.summary[sw];
-            while (sword) {
-                int sbit = __builtin_ctzll(sword);
-                sword &= sword - 1;
-                size_t w = (sw << 6u) + static_cast<size_t>(sbit);
-                if (w >= window.bitmap.size()) continue;
-                uint64_t word = window.bitmap[w];
-                while (word) {
-                    int b = __builtin_ctzll(word);
-                    word &= word - 1;
-                    size_t idx = (w << 6u) + static_cast<size_t>(b);
-                    if (idx < window.levels.size())
-                        window.levels[idx].quantity = 0;
-                }
-                window.bitmap[w] = 0;
+void SideBook<S>::clearActive()
+{
+    for (size_t sw = 0; sw < window.summary.size(); ++sw) {
+        uint64_t sword = window.summary[sw];
+        while (sword) {
+            const size_t w = (sw << 6u) + static_cast<size_t>(__builtin_ctzll(sword));
+            sword &= sword - 1;
+            if (w >= window.bitmap.size())
+                continue;
+            uint64_t word = window.bitmap[w];
+            while (word) {
+                const size_t idx = (w << 6u) + static_cast<size_t>(__builtin_ctzll(word));
+                word &= word - 1;
+                if (idx < window.levels.size())
+                    window.levels[idx].quantity = 0;
             }
-            window.summary[sw] = 0;  // all words in this summary block are now zero
+            window.bitmap[w] = 0;
         }
-    };
-
-    if (count == 0) {
-        clearActive();
-        best_abs_tick = min_abs_tick = max_abs_tick = -1;
-        return;
+        window.summary[sw] = 0;
     }
+    best_abs_tick = -1;
+    min_abs_tick  = -1;
+    max_abs_tick  = -1;
+}
+
+// Rebuild this side from a REST depth snapshot. Reuses the current window
+// whenever it is large enough: only the previously active levels are cleared
+// (O(active)), so a resync costs microseconds instead of re-zeroing the whole
+// window. Allocates only when the snapshot needs a larger window than any
+// held so far, and never below min_window_size_ (the configured size).
+template<Side S>
+void SideBook<S>::applySnapshot(const std::pair<int64_t, uint64_t>* data, size_t count,
+                                int64_t band_lo, int64_t band_hi) {
+    clearActive();
+
+    if (count == 0)
+        return;  // empty side: keep the (now empty) window so later updates stay in bounds
 
     int64_t lo = data[0].first;
     int64_t hi = data[0].first;
     for (size_t i = 1; i < count; ++i) {
-        const int64_t t = data[i].first;
-        if (t < lo) lo = t;
-        if (t > hi) hi = t;
+        const int64_t tick = data[i].first;
+        if (tick < lo) lo = tick;
+        if (tick > hi) hi = tick;
     }
 
-    const int64_t cur_end = window.base_tick + static_cast<int64_t>(window.size);
-    const bool fits = (window.size > 0) && (lo >= window.base_tick) && (hi < cur_end);
+    const int64_t active_range = hi - lo;
+    const int64_t margin =
+            static_cast<int64_t>(static_cast<double>(active_range) * HYSTERESIS_MARGIN_RATIO) + 20000;
 
-    if (fits) {
-        // Fast path: only clears active levels
-        clearActive();
-    } else {
-        // Slow path: reallocate window and summary, both zeroed
-        const int64_t active_range = hi - lo;
-        const int64_t margin = static_cast<int64_t>(active_range * HYSTERESIS_MARGIN_RATIO) + 1000;
-        int64_t new_size = std::max(active_range + 2 * margin + 1,
-                                    static_cast<int64_t>(window.size));
-        if (new_size <= 0 || new_size > 100'000'000LL)
-            throw std::runtime_error("applySnapshot: window size out of range");
+    // Cover the snapshot plus hysteresis, and the requested band, so a later
+    // in-band update never lands outside the window (a recenter allocates
+    // and copies the whole window: ~10 ms for a 20M-slot side).
+    int64_t lo_req = lo - margin;
+    int64_t hi_req = hi + margin;
+    if (band_lo >= 0) lo_req = std::min(lo_req, band_lo);
+    if (band_hi >= 0) hi_req = std::max(hi_req, band_hi);
 
-        int64_t new_base = lo - margin;
-        if (new_base < 0) new_base = 0;
-        const int64_t needed = hi - new_base + 1;
-        if (needed > new_size) new_size = needed;
-        if (new_size > 100'000'000LL)
-            throw std::runtime_error("applySnapshot: window size out of range");
+    int64_t new_base = lo_req;
+    if (new_base < 0) new_base = 0;
 
-        window.base_tick = new_base;
-        window.size = static_cast<size_t>(new_size);
+    int64_t needed = std::max<int64_t>(hi_req - new_base + 1, static_cast<int64_t>(min_window_size_));
+    if (needed <= 0 || needed > 100'000'000LL)
+        throw std::runtime_error("applySnapshot: window size out of range");
+
+    // Spread any spare room evenly below and above the required range, so a
+    // price move in either direction stays inside the window.
+    auto placeBase = [&](size_t size) {
+        const int64_t slack = static_cast<int64_t>(size) - (hi_req - lo_req + 1);
+        int64_t base = lo_req - std::max<int64_t>(slack, 0) / 2;
+        window.base_tick = base < 0 ? 0 : base;
+    };
+
+    if (window.levels.size() < static_cast<size_t>(needed)) {
+        window.size = static_cast<size_t>(needed);
         window.levels.assign(window.size, PriceLevel{});
         window.bitmap.assign(bitmapWords(window.size), 0ULL);
         window.summary.assign((window.bitmap.size() + 63) / 64, 0ULL);
+    } else {
+        // Every slot is zero after clearActive(): rebasing is just a new origin.
+        window.size = window.levels.size();
     }
+    placeBase(window.size);
+    (void)new_base;
 
-    best_abs_tick = min_abs_tick = max_abs_tick = -1;
-
-    // Write levels and update summary incrementally
     for (size_t i = 0; i < count; ++i) {
         const int64_t tick = data[i].first;
         const uint64_t qty = data[i].second;
-        if (qty == 0) continue;
+        if (qty == 0)
+            continue;
 
         const size_t idx = static_cast<size_t>(tick - window.base_tick);
         window.levels[idx].quantity = qty;
 
-        const size_t word = idx >> 6u;
-        const uint64_t mask = 1ULL << (idx & 63u);
-        const bool was_zero = (window.bitmap[word] == 0);
-        window.bitmap[word] |= mask;
-        if (was_zero) {
-            window.summary[word >> 6] |= (1ULL << (word & 63));
+        const size_t word = idx >> 6;
+        window.bitmap[word] |= 1ULL << (idx & 63);
+        window.summary[word >> 6] |= 1ULL << (word & 63);
+
+        if (min_abs_tick == -1) {
+            min_abs_tick = max_abs_tick = tick;
+        } else {
+            min_abs_tick = std::min(min_abs_tick, tick);
+            max_abs_tick = std::max(max_abs_tick, tick);
         }
     }
-
-    recalcBounds();
-    recalcBest();
+    best_abs_tick = bestAbsTick();
 }
 // ---------------------------------------------------------------------------
 
@@ -673,7 +768,7 @@ bool SideBook<S>::verifyConsistency() const {
         }
     }
     return true;
-}
+};
 
 // ---------------------------------------------------------------------------
 

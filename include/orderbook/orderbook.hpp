@@ -99,9 +99,23 @@ public:
     // are ignored. Public so ShadowBook applies exactly the same rule.
     static constexpr double MAX_DEPTH_RATIO = 0.50;  // 50% from best
 
+    // Would a non-zero update at this tick pass the depth filter? Same test
+    // updateBid()/updateAsk() apply.
+    bool acceptsBid(int64_t tick) const {
+        const int64_t best = bids.bestAbsTick();
+        return best == -1 ||
+               static_cast<double>(best - tick) / static_cast<double>(best) <= MAX_DEPTH_RATIO;
+    }
+    bool acceptsAsk(int64_t tick) const {
+        const int64_t best = asks.bestAbsTick();
+        return best == -1 ||
+               static_cast<double>(tick - best) / static_cast<double>(best) <= MAX_DEPTH_RATIO;
+    }
+
     std::shared_mutex& getMutex() const { return mutex_; }
     ActiveSnapshot snapshotActiveLevels() const;
     ActiveSnapshot snapshotActiveLevelsLocked() const;  // no lock, assumes caller holds mutex_
+    void snapshotActiveLevelsInto(ActiveSnapshot& snap) const;  // no lock; reuses snap's capacity
 
     bool verifyConsistency() const;          // public, locks, then calls Locked version
     bool verifyConsistencyLocked() const;    // no lock, assumes caller holds mutex_
@@ -109,6 +123,10 @@ public:
         return std::max(bids.getWindow().size, asks.getWindow().size);
     }
     
+    // Inline so applyDelta()'s per-message "already in window" check is free.
+    void prepareBidRange(int64_t lo, int64_t hi) { bids.prepareRange(lo, hi); }
+    void prepareAskRange(int64_t lo, int64_t hi) { asks.prepareRange(lo, hi); }
+
 
 
 

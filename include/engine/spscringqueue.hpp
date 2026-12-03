@@ -125,6 +125,30 @@ public:
         return true;
     }
 
+    // Like tryPush(), but `value` is moved from only on success. On failure
+    // (full or closed) the caller still owns it -- e.g. keeps a pooled buffer
+    // instead of freeing it. Counts a drop exactly like tryPush().
+    bool tryPushOrKeep(T& value) noexcept {
+        const std::size_t tail = tail_.load(std::memory_order_relaxed);
+
+        if (tail - prod_cached_head_ >= Capacity) {
+            prod_cached_head_ = head_.load(std::memory_order_acquire);
+            if (tail - prod_cached_head_ >= Capacity) {
+                dropped_count_.fetch_add(1, std::memory_order_relaxed);
+                return false;
+            }
+        }
+
+        if (closed_.load(std::memory_order_relaxed)) {
+            dropped_count_.fetch_add(1, std::memory_order_relaxed);
+            return false;
+        }
+
+        ::new (static_cast<void*>(slot(tail))) T(std::move(value));
+        tail_.store(tail + 1, std::memory_order_release);
+        return true;
+    }
+
     // ---- Consumer-side only ---------------------------------------------
 
     // Non-blocking pop. Returns false if nothing available right now.
@@ -207,8 +231,12 @@ public:
     uint64_t droppedCount() const noexcept {
         return dropped_count_.load(std::memory_order_acquire);
     }
+    // Consumer side. Subtracts what it observed rather than storing 0, so a
+    // drop the producer counts concurrently is never lost.
     void resetDroppedCount() noexcept {
-        dropped_count_.store(0, std::memory_order_relaxed);
+        const uint64_t seen = dropped_count_.load(std::memory_order_acquire);
+        if (seen != 0)
+            dropped_count_.fetch_sub(seen, std::memory_order_acq_rel);
     }
 
     // Unblocks any thread currently spinning/sleeping in pop().

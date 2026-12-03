@@ -121,9 +121,22 @@ bool DiffHistoryBuffer::getRange(uint64_t from_seq,
     uint64_t current = from_seq;
     bool found_first = false;
 
-    // Start scanning from the oldest retained entry.
-    size_t idx = head_;
-    for (size_t i = 0; i < size_; ++i) {
+    // Find where to start by walking back from the newest entry: the
+    // Validator asks for the last few seconds, so this keeps the time the
+    // lock is held (and the shard's push() can wait) proportional to the
+    // requested range rather than to the whole ring. Entries are in
+    // sequence order, so everything before the first entry with
+    // u <= from_seq is too old.
+    size_t skip = size_;
+    while (skip > 0) {
+        const Entry& e = entries_[(head_ + skip - 1) % capacity_];
+        if (e.u <= from_seq) break;
+        --skip;
+    }
+    if (skip > 0) --skip;  // keep the boundary entry: the loop below re-checks it
+
+    size_t idx = (head_ + skip) % capacity_;
+    for (size_t i = skip; i < size_; ++i) {
         const Entry& d = entries_[idx];
         idx = (idx + 1) % capacity_;
         if (!found_first) {

@@ -3,7 +3,7 @@
 #include "orderbook/orderbook.hpp"
 #include "networking/rest_client.hpp"
 #include "engine/diff_history_buffer.hpp"
-#include "engine/reconciler.hpp"
+#include "engine/symbol_engine.hpp"
 #include "utils/metrics.hpp"
 #include "engine/comparebooks.hpp"
 #include "engine/shadow_book.hpp"
@@ -36,8 +36,9 @@ struct ShadowResult {
  * validator compares only the portion of the book that the exchange exposes.
  *
  * Threading:
- *   - Runs on its own thread.
- *   - Gets the live book's levels from Reconciler::requestFreeze(); never
+ *   - Driven by a ValidatorService thread shared by every symbol
+ *     (validateIfDue()); stop() may be called from any thread.
+ *   - Gets the live book's levels from SymbolEngine::requestFreeze(); never
  *     reads the live book directly.
  *   - Never modifies the live book.
  */
@@ -45,15 +46,18 @@ class Validator {
 public:
     Validator(DiffHistoryBuffer& history,
               RestClient& rest,
-              Reconciler& reconciler,
+              SymbolEngine& engine,
               MetricsCollector& metrics,
               size_t window_size = 1'000'000,
               std::chrono::seconds interval = std::chrono::seconds(60));
 
     ~Validator();
 
-    void run();
+    // Run one validation if the interval has elapsed and the engine is live.
+    // Called by the ValidatorService thread.
+    void validateIfDue(std::chrono::steady_clock::time_point now);
     void stop();
+    const std::string& symbol() const { return engine_.symbol(); }
 
     // Metrics
     uint64_t successCount() const { return success_count_.load(std::memory_order_acquire); }
@@ -63,6 +67,8 @@ public:
 
 private:
     void updateTimestamp();
+    // Sleep up to `d`; returns false if stop() was called (abort the cycle).
+    bool sleepFor(std::chrono::milliseconds d);
     bool performValidation();
     bool freeze(uint64_t& F,
                 std::vector<std::pair<int64_t, uint64_t>>& frozen_bids,
@@ -84,10 +90,10 @@ private:
 
     // Members
     // No reference to the live book: its copy comes from
-    // Reconciler::requestFreeze(), serviced by the engine thread.
+    // SymbolEngine::requestFreeze(), serviced by the owning shard.
     DiffHistoryBuffer& history_;
     RestClient& rest_;
-    Reconciler& reconciler_;
+    SymbolEngine& engine_;
     MetricsCollector& metrics_;
 
 
@@ -97,6 +103,10 @@ private:
     // Refilled from each REST snapshot. Sorted vectors sized to the snapshot
     // (~10k levels) rather than a tick-indexed window (320 MB for BTC).
     ShadowBook shadow_;
+
+    // Reused by every freeze so the shard's copy does not allocate once warm.
+    SymbolEngine::FrozenBook frozen_;
+    std::chrono::steady_clock::time_point next_due_;
 
     std::atomic<bool> running_{true};
     std::mutex cv_mutex_;
@@ -118,4 +128,31 @@ private:
     size_t consecutive_large_gap_ = 0;
     static constexpr size_t MAX_CONSECUTIVE_LARGE_GAP = 3;
 
+};
+
+/**
+ * ValidatorService – one background thread that runs every symbol's Validator
+ * in turn when it is due. Replaces one validator thread per symbol.
+ */
+class ValidatorService {
+public:
+    ValidatorService() = default;
+    ~ValidatorService();
+
+    ValidatorService(const ValidatorService&) = delete;
+    ValidatorService& operator=(const ValidatorService&) = delete;
+
+    void add(Validator* validator);  // before start() only
+    void start();
+    void stop();   // also interrupts a validation in progress
+    void join();
+
+private:
+    void run();
+
+    std::vector<Validator*> validators_;
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool stopping_ = false;  // guarded by mutex_
+    std::thread thread_;
 };

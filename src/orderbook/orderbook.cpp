@@ -28,8 +28,23 @@ void OrderBook::applySnapshot(const std::vector<std::pair<int64_t, uint64_t>>& b
 
     // Each SideBook sees only its own side's ticks.
     // applySnapshot sizes the window from actual data — zero recenters.
-    bids.applySnapshot(bids_data.data(), bids_data.size());
-    asks.applySnapshot(asks_data.data(), asks_data.size());
+    // Each window also covers the band the depth filter accepts around the
+    // best price ([best bid x 0.5, best ask x 1.5] at MAX_DEPTH_RATIO = 0.5),
+    // so no in-band update forces a recenter later.
+    int64_t bid_band_lo = -1;
+    if (!bids_data.empty()) {
+        int64_t best_bid = bids_data.front().first;
+        for (const auto& [tick, qty] : bids_data) best_bid = std::max(best_bid, tick);
+        bid_band_lo = best_bid - static_cast<int64_t>(static_cast<double>(best_bid) * MAX_DEPTH_RATIO);
+    }
+    int64_t ask_band_hi = -1;
+    if (!asks_data.empty()) {
+        int64_t best_ask = asks_data.front().first;
+        for (const auto& [tick, qty] : asks_data) best_ask = std::min(best_ask, tick);
+        ask_band_hi = best_ask + static_cast<int64_t>(static_cast<double>(best_ask) * MAX_DEPTH_RATIO);
+    }
+    bids.applySnapshot(bids_data.data(), bids_data.size(), bid_band_lo, -1);
+    asks.applySnapshot(asks_data.data(), asks_data.size(), -1, ask_band_hi);
 
     // recalcBest is called inside applySnapshot — no extra call needed here.
 }
@@ -39,15 +54,8 @@ void OrderBook::applySnapshot(const std::vector<std::pair<int64_t, uint64_t>>& b
 // ---------------------------------------------------------------------
 
 void OrderBook::updateBid(int64_t tick, uint64_t qty) {
-    if (qty > 0 && bids.bestAbsTick() != -1) {
-        const double ratio = static_cast<double>(bids.bestAbsTick() - tick)
-                           / static_cast<double>(bids.bestAbsTick());
-        if (ratio > MAX_DEPTH_RATIO) {
-            // SB_LOG("updateBid: rejecting deep tick=%lld (%.1f%% from best=%lld)",
-            //        (long long)tick, ratio * 100.0, (long long)bids.bestAbsTick());
-            return;
-        }
-    }
+    if (qty > 0 && !acceptsBid(tick))
+        return;  // further than MAX_DEPTH_RATIO from the best bid
     bids.updateLevel(tick, qty);
 }
 
@@ -55,19 +63,12 @@ void OrderBook::updateAsk(int64_t tick, uint64_t qty) {
     // std::cout << "[Ask] tick=" << abs_tick
         // << " qty=" << quantity << '\n';
 
-    if(qty > 0 && asks.bestAbsTick() != -1){
-        const double ratio = static_cast<double>(tick - asks.bestAbsTick() )
-                           / static_cast<double>(asks.bestAbsTick());
-
-        if (ratio > MAX_DEPTH_RATIO) {
-            // SB_LOG("updateAsk: rejecting deep tick=%lld (%.1f%% from best=%lld)",
-            //        (long long)tick, ratio * 100.0, (long long)asks.bestAbsTick());
-            return;
-        }
-    }
-
+    if (qty > 0 && !acceptsAsk(tick))
+        return;  // further than MAX_DEPTH_RATIO from the best ask
     asks.updateLevel(tick, qty);
 }
+
+
 
 // ---------------------------------------------------------------------
 // Read API
@@ -102,6 +103,16 @@ OrderBook::ActiveSnapshot OrderBook::snapshotActiveLevelsLocked() const {
     ActiveSnapshot snap;
     snap.bids.reserve(8192);
     snap.asks.reserve(8192);
+    snapshotActiveLevelsInto(snap);
+    return snap;
+}
+
+// Refill `snap` with every active level (bids best-first, asks best-first).
+// Clears and reuses the caller's vectors, so a caller that keeps the same
+// ActiveSnapshot across calls allocates only when the book grows.
+void OrderBook::snapshotActiveLevelsInto(ActiveSnapshot& snap) const {
+    snap.bids.clear();
+    snap.asks.clear();
 
     // The summary bitmap has one bit per non-empty bitmap word, so both loops
     // visit only words that hold active levels: cost ~ active levels, not
@@ -147,7 +158,6 @@ OrderBook::ActiveSnapshot OrderBook::snapshotActiveLevelsLocked() const {
         }
     }
 
-    return snap;
 }
 
 

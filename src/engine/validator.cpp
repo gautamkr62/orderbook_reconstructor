@@ -6,6 +6,7 @@
 #include "engine/apply_delta.hpp"
 #include "engine/comparebooks.hpp"
 #include "utils/json_levels.hpp"
+#include "engine/snapshot_parser.hpp"
 
 #include <simdjson.h>
 
@@ -22,11 +23,12 @@
 // ---------------------------------------------------------------------
 Validator::Validator(DiffHistoryBuffer &history,
                      RestClient &rest,
-                     Reconciler &reconciler,
+                     SymbolEngine &engine,
                      MetricsCollector& metrics,
                      size_t window_size,
                      std::chrono::seconds interval)
-    : history_(history), rest_(rest), reconciler_(reconciler) , metrics_(metrics), window_size_(window_size), interval_(interval) {}
+    : history_(history), rest_(rest), engine_(engine), metrics_(metrics), window_size_(window_size), interval_(interval),
+      next_due_(std::chrono::steady_clock::now() + interval) {}
 
 Validator::~Validator()
 {
@@ -35,8 +37,18 @@ Validator::~Validator()
 
 void Validator::stop()
 {
-    running_.store(false, std::memory_order_release);
+    {
+        // Under the mutex so a sleeper cannot miss the wake-up.
+        std::lock_guard<std::mutex> lock(cv_mutex_);
+        running_.store(false, std::memory_order_release);
+    }
     cv_.notify_all();
+}
+
+bool Validator::sleepFor(std::chrono::milliseconds d)
+{
+    std::unique_lock<std::mutex> lock(cv_mutex_);
+    return !cv_.wait_for(lock, d, [this] { return !running_.load(std::memory_order_acquire); });
 }
 
 void Validator::updateTimestamp()
@@ -49,41 +61,26 @@ void Validator::updateTimestamp()
 }
 
 // ---------------------------------------------------------------------
-// run() – Main loop
+// validateIfDue() – called by the ValidatorService thread
 // ---------------------------------------------------------------------
-void Validator::run()
+void Validator::validateIfDue(std::chrono::steady_clock::time_point now)
 {
-    if (!reconciler_.waitUntilInitialized(std::chrono::seconds(30)))
-    {
-        std::cerr << "[Validator] Reconciler not initialized. Exiting." << std::endl;
+    if (!running_.load(std::memory_order_acquire) || now < next_due_)
         return;
-    }
+    next_due_ = now + interval_;
 
-    std::cout << "[Validator] Thread started in validator.\n";
+    // Only a live engine has a book worth checking (not during bootstrap or
+    // resync, when it declines freezes anyway).
+    if (!engine_.isLive() || engine_.isSyncing())
+        return;
 
-    while (running_.load(std::memory_order_acquire))
-    {
-        std::unique_lock<std::mutex> lock(cv_mutex_);
-        bool stopped = cv_.wait_for(
-            lock,
-            interval_,
-            [this]
-            {
-                return !running_.load(std::memory_order_acquire);
-            });
-        if (stopped)
-            break;
-        lock.unlock();
-
-        if (reconciler_.isSyncing())
-        {
-            continue;
-        }
-
+    try {
         performValidation();
+    } catch (const std::exception& e) {
+        // Keep validating this symbol next interval instead of dying silently.
+        std::cerr << "[Validator] " << engine_.symbol() << ": validation aborted: " << e.what() << std::endl;
     }
-
-    std::cout << "[Validator] Thread stopped.\n";
+    next_due_ = std::chrono::steady_clock::now() + interval_;
 }
 
 // ---------------------------------------------------------------------
@@ -91,13 +88,13 @@ void Validator::run()
 // ---------------------------------------------------------------------
 bool Validator::performValidation()
 {
-    if (reconciler_.isSyncing())
+    if (engine_.isSyncing())
     {
-        metrics_.incValidationMismatch();
+        metrics_.incValidationSkipped();
         return false;
     }
 
-    std::cout << "[Validator] Starting validation cycle..." << std::endl;
+    std::cout << "[Validator] " << engine_.symbol() << ": starting validation cycle..." << std::endl;
 
     auto runAttempt =
         [&](std::string &mismatch_details,
@@ -148,8 +145,9 @@ bool Validator::performValidation()
                 const auto timeout = std::chrono::seconds(5);
                 while (true)
                 {
-                    std::this_thread::sleep_for(std::chrono::milliseconds(50));
-                    uint64_t current_F = reconciler_.getLastAppliedSeq();
+                    if (!sleepFor(std::chrono::milliseconds(50)))
+                        return false;  // stopping
+                    uint64_t current_F = engine_.getLastAppliedSeq();
                     if (current_F >= S)
                     {
                         break;
@@ -194,7 +192,7 @@ bool Validator::performValidation()
                         std::cerr << "[Validator] Consecutive large gaps threshold reached. "
                                 << "Triggering resync." << std::endl;
                         consecutive_large_gap_ = 0;   // reset after triggering resync
-                        reconciler_.triggerResync();
+                        engine_.triggerResync();
                         updateTimestamp();
                         metrics_.incValidationSkipped();
                         return true;   // resync will happen asynchronously; skip this round
@@ -305,7 +303,8 @@ bool Validator::performValidation()
     else
     {
         std::cout << "[Validator] Validation failed. Retrying in 5 seconds." << std::endl;
-        std::this_thread::sleep_for(std::chrono::seconds(5));
+        if (!sleepFor(std::chrono::seconds(5)))
+            return false;  // stopping
     }
 
     // ---- Attempt 2 ----
@@ -346,7 +345,7 @@ bool Validator::performValidation()
 
     std::cerr << "[Validator] Validation failed: " << final_mismatch << std::endl;
 
-    reconciler_.triggerResync();
+    engine_.triggerResync();
     return false;
 }
 
@@ -361,10 +360,10 @@ bool Validator::freeze(uint64_t &F,
                        int64_t &known_bid_floor,
                        int64_t &known_ask_ceiling)
 {
-    // The engine thread copies the live book between messages; nothing here
-    // touches the live book or takes a lock the engine would wait on.
-    Reconciler::FrozenBook frozen;
-    if (!reconciler_.requestFreeze(frozen, std::chrono::seconds(2)))
+    // The owning shard copies the live book between messages; nothing here
+    // touches the live book or takes a lock the shard would wait on.
+    SymbolEngine::FrozenBook& frozen = frozen_;
+    if (!engine_.requestFreeze(frozen, std::chrono::seconds(2)))
     {
         std::cerr << "[Validator] Engine did not service the freeze request (busy or resyncing). Skipping this round." << std::endl;
         return false;
@@ -388,8 +387,9 @@ bool Validator::freeze(uint64_t &F,
         return false;
     }
 
-    frozen_bids = std::move(snap.bids);
-    frozen_asks = std::move(snap.asks);
+    // Copy (not move): frozen_ keeps its capacity for the next freeze.
+    frozen_bids.assign(snap.bids.begin(), snap.bids.end());
+    frozen_asks.assign(snap.asks.begin(), snap.asks.end());
 
     if (frozen_bids.empty() || frozen_asks.empty())
     {
@@ -411,43 +411,14 @@ bool Validator::parseSnapshot(const std::string &json,
 {
     std::cout << "[Validator] parseSnapshot: parsing JSON of size " << json.size() << " bytes" << std::endl;
 
-    simdjson::ondemand::parser parser;
-    const auto &info = reconciler_.symbolInfo();
-
-    simdjson::padded_string padded(json);
-    auto doc_result = parser.iterate(padded);
-    if (doc_result.error())
+    const auto &info = engine_.symbolInfo();
+    std::string error;
+    if (!parseDepthSnapshot(json, info.tick_decimals, info.qty_decimals,
+                            snapshot_seq, parsed_bids, parsed_asks, error))
     {
-        std::cerr << "[Validator] simdjson parse error: " << simdjson::error_message(doc_result.error()) << std::endl;
+        std::cerr << "[Validator] " << error << std::endl;
         std::cerr << "[Validator] JSON snippet: " << json.substr(0, 200) << "..." << std::endl;
         return false;
-    }
-    auto doc = std::move(doc_result).value();
-
-    snapshot_seq = doc["lastUpdateId"];
-
-    // Bids
-    auto bids_arr = doc["bids"].get_array();
-    parsed_bids.reserve(bids_arr.count_elements());
-    for (auto bid : bids_arr)
-    {
-        std::string_view price_str, qty_str;
-        readPriceQty(bid, price_str, qty_str);
-        int64_t tick = parsePriceToTick(price_str, info.tick_decimals);
-        uint64_t qty = parseQuantityToScaled(qty_str, info.qty_decimals);
-        parsed_bids.emplace_back(tick, qty);
-    }
-
-    // Asks
-    auto asks_arr = doc["asks"].get_array();
-    parsed_asks.reserve(asks_arr.count_elements());
-    for (auto ask : asks_arr)
-    {
-        std::string_view price_str, qty_str;
-        readPriceQty(ask, price_str, qty_str);
-        int64_t tick = parsePriceToTick(price_str, info.tick_decimals);
-        uint64_t qty = parseQuantityToScaled(qty_str, info.qty_decimals);
-        parsed_asks.emplace_back(tick, qty);
     }
 
     std::cout << "[Validator] parseSnapshot: parsed " << parsed_bids.size() << " bids and "
@@ -504,7 +475,7 @@ bool Validator::replayHistory(uint64_t S, uint64_t F, ShadowBook &shadow)
 }
 bool Validator::buildShadowBook(ShadowResult &result)
 {
-    const auto &info = reconciler_.symbolInfo();
+    const auto &info = engine_.symbolInfo();
 
     RestResponse response = rest_.fetchDepthSnapshot(info.symbol, 5000);
     if (!response.ok())
@@ -600,4 +571,56 @@ std::chrono::system_clock::time_point Validator::lastValidationTime() const
     int64_t ms = last_validation_timestamp_ms_.load(std::memory_order_acquire);
     return std::chrono::time_point<std::chrono::system_clock>(
         std::chrono::milliseconds(ms));
+}
+
+// ---------------------------------------------------------------------
+// ValidatorService
+// ---------------------------------------------------------------------
+ValidatorService::~ValidatorService()
+{
+    stop();
+    join();
+}
+
+void ValidatorService::add(Validator *validator)
+{
+    validators_.push_back(validator);
+}
+
+void ValidatorService::start()
+{
+    thread_ = std::thread([this] { run(); });
+}
+
+void ValidatorService::stop()
+{
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        stopping_ = true;
+    }
+    cv_.notify_all();
+    for (Validator *v : validators_)
+        v->stop();  // interrupts a validation's sleeps
+}
+
+void ValidatorService::join()
+{
+    if (thread_.joinable())
+        thread_.join();
+}
+
+void ValidatorService::run()
+{
+    std::cout << "[Validator] Service started for " << validators_.size() << " symbol(s).\n";
+    std::unique_lock<std::mutex> lock(mutex_);
+    while (!stopping_)
+    {
+        lock.unlock();
+        const auto now = std::chrono::steady_clock::now();
+        for (Validator *v : validators_)
+            v->validateIfDue(now);
+        lock.lock();
+        cv_.wait_for(lock, std::chrono::milliseconds(200), [this] { return stopping_; });
+    }
+    std::cout << "[Validator] Service stopped.\n";
 }

@@ -5,6 +5,20 @@ set(CMAKE_CXX_STANDARD 20)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 
 # ---------------------------------------------------------------------
+# ThreadSanitizer build type (-DCMAKE_BUILD_TYPE=TSan). Defined before the
+# dependencies are fetched so simdjson and gtest are instrumented too.
+# ---------------------------------------------------------------------
+if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
+    set(CMAKE_CXX_FLAGS_TSAN "-fsanitize=thread -g -O1 -fno-omit-frame-pointer")
+    set(CMAKE_C_FLAGS_TSAN "-fsanitize=thread -g -O1 -fno-omit-frame-pointer")
+    set(CMAKE_EXE_LINKER_FLAGS_TSAN "-fsanitize=thread")
+    if (CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+        # Boost.Asio uses atomic_thread_fence, which TSan cannot model.
+        string(APPEND CMAKE_CXX_FLAGS_TSAN " -Wno-tsan")
+    endif()
+endif()
+
+# ---------------------------------------------------------------------
 # 1. Fetch dependencies
 # ---------------------------------------------------------------------
 include(FetchContent)
@@ -33,7 +47,10 @@ FetchContent_MakeAvailable(googletest simdjson)
 # ---------------------------------------------------------------------
 # 2. Find Boost and OpenSSL
 # ---------------------------------------------------------------------
-find_package(Boost REQUIRED COMPONENTS system)
+find_package(Boost REQUIRED)
+
+# find_library(BOOST_SYSTEM_LIBRARY NAMES boost_system REQUIRED)
+
 find_package(OpenSSL REQUIRED)
 find_package(Threads REQUIRED)
 
@@ -52,7 +69,10 @@ set(SOURCES
     src/orderbook/orderbook.cpp
     src/networking/rest_client.cpp
     src/networking/websocket_client.cpp
-    src/engine/reconciler.cpp
+    src/engine/symbol_engine.cpp
+    src/engine/shard.cpp
+    src/engine/rest_snapshot_worker.cpp
+    src/engine/snapshot_parser.cpp
     src/engine/validator.cpp
     src/engine/diff_history_buffer.cpp
     src/engine/apply_delta.cpp
@@ -71,13 +91,6 @@ set(SOURCES
 # endif()
 
 
-# ---------------------------------------------------------------------
-# ThreadSanitizer build type
-# ---------------------------------------------------------------------
-if (CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
-    set(CMAKE_CXX_FLAGS_TSAN "-fsanitize=thread -g -O1 -fno-omit-frame-pointer -Wno-tsan")
-    set(CMAKE_EXE_LINKER_FLAGS_TSAN "-fsanitize=thread")
-endif()
 
 # ---------------------------------------------------------------------
 # 5. Main Executable
@@ -85,7 +98,7 @@ endif()
 add_executable(orderbook_demo ${SOURCES})
 
 target_link_libraries(orderbook_demo
-    ${Boost_LIBRARIES}
+    Boost::headers
     OpenSSL::SSL        # imported targets also carry the include dir
     OpenSSL::Crypto     # (needed for keg-only Homebrew openssl@3)
     simdjson::simdjson
@@ -131,7 +144,27 @@ endif()
 # ---------------------------------------------------------------------
 # 8. Unit Tests
 # ---------------------------------------------------------------------
-# enable_testing()
+enable_testing()
+include(GoogleTest)
+
+# ---- test_shard: symbol sharding, network-free (replays benchmarks/data) ----
+add_executable(test_shard
+    tests/test_shard.cpp
+    src/engine/symbol_engine.cpp
+    src/engine/shard.cpp
+    src/engine/snapshot_parser.cpp
+    src/engine/delta_parser.cpp
+    src/engine/apply_delta.cpp
+    src/engine/diff_history_buffer.cpp
+    src/orderbook/orderbook.cpp
+    src/utils/price_parser.cpp
+)
+target_link_libraries(test_shard GTest::gtest_main simdjson::simdjson Threads::Threads)
+target_compile_definitions(test_shard PRIVATE TEST_DATA_DIR="${PROJECT_SOURCE_DIR}/benchmarks/data")
+target_compile_options(test_shard PRIVATE -Wall -Wextra)
+gtest_discover_tests(test_shard DISCOVERY_TIMEOUT 60)
+
+# Older unit tests below predate the current book API (see updates.md).
 
 # # ---- test_price_parser ----
 # add_executable(test_price_parser
