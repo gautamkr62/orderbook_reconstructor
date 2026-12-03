@@ -265,6 +265,7 @@ struct Rig {
         cfg.retry_backoff = 50ms;
         cfg.drain_timeout = 3s;
         cfg.feed_stall_timeout = 60s;  // tests feed in bursts
+        cfg.latency_settle = 0ms;      // record latency from the first live frame
         return cfg;
     }
 

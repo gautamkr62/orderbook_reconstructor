@@ -126,6 +126,7 @@ private:
     // large gap 
 
     size_t consecutive_large_gap_ = 0;
+    bool cycle_skipped_ = false;  // this cycle found nothing comparable (not a failure)
     static constexpr size_t MAX_CONSECUTIVE_LARGE_GAP = 3;
 
 };

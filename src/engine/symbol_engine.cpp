@@ -83,8 +83,8 @@ void SymbolEngine::onFrame(std::string_view frame)
     if (io_has_spare_) {
         item.buf = std::move(io_spare_buf_);
         io_has_spare_ = false;
-    } else {
-        free_buffers_.tryPop(item.buf);  // empty pool -> fillFrameBuffer allocates
+    } else if (!free_buffers_.tryPop(item.buf)) {
+        metrics_.incPoolFallback();      // empty pool -> fillFrameBuffer allocates
     }
     fillFrameBuffer(item.buf, frame);
     item.len = frame.size();
@@ -173,15 +173,16 @@ size_t SymbolEngine::poll(size_t max_msgs)
 
 size_t SymbolEngine::pollLive(size_t max_msgs)
 {
-    if (queue_.droppedCount() > 0) {
-        std::cerr << "[Engine] " << symbol_ << ": detected " << queue_.droppedCount()
+    if (const uint64_t dropped = queue_.droppedCount(); dropped > 0) {
+        std::cerr << "[Engine] " << symbol_ << ": detected " << dropped
                   << " dropped WebSocket messages. Triggering resync." << std::endl;
+        metrics_.addDroppedFrames(dropped);
         queue_.resetDroppedCount();
-        beginBootstrap(true, "dropped messages");
+        beginBootstrap(true, ResyncReason::DroppedFrames);
         return 1;
     }
     if (resync_requested_.load(std::memory_order_acquire)) {
-        beginBootstrap(true, "resync requested");
+        beginBootstrap(true, resync_reason_.load(std::memory_order_acquire));
         return 1;
     }
 
@@ -189,18 +190,21 @@ size_t SymbolEngine::pollLive(size_t max_msgs)
     QueuedDelta msg;
     while (n < max_msgs && queue_.tryPop(msg)) {
         try {
-            processLiveDelta(msg);
+            processLiveDelta(msg, cfg_.stage_timing ? Clock::now() : Clock::time_point{});
         } catch (const std::exception& e) {
             // A bad frame must not take the shard down or freeze the book.
             std::cerr << "[Engine] " << symbol_ << ": failed to process message: " << e.what()
                       << ". Triggering resync." << std::endl;
-            resync_requested_.store(true, std::memory_order_release);
+            requestResync(ResyncReason::BadFrame);
         }
         recycleBuffer(msg);
         ++n;
         if (resync_requested_.load(std::memory_order_relaxed))
             return n;  // never copy a book that is about to be rebuilt
     }
+
+    if (n > 0)
+        metrics_.observeQueueDepth(n + queue_.size());
 
     // Between two messages the book is consistent: serve a pending freeze
     // after every batch, so a busy queue cannot starve the Validator.
@@ -209,7 +213,7 @@ size_t SymbolEngine::pollLive(size_t max_msgs)
     return n;
 }
 
-void SymbolEngine::processLiveDelta(const QueuedDelta& msg)
+void SymbolEngine::processLiveDelta(const QueuedDelta& msg, Clock::time_point pop_time)
 {
     // 1. Parse (into this thread's reusable Delta).
     Delta& delta = scratchDelta();
@@ -225,7 +229,7 @@ void SymbolEngine::processLiveDelta(const QueuedDelta& msg)
 
     if (U != seq + 1) {
         // Gap or overlap in steady state.
-        resync_requested_.store(true, std::memory_order_release);
+        requestResync(ResyncReason::SequenceGap);
         return;
     }
 
@@ -241,8 +245,12 @@ void SymbolEngine::processLiveDelta(const QueuedDelta& msg)
     history_.push(delta);  // copies into the preallocated ring — no allocation
 
     // End-to-end: frame received on the IO thread -> book updated
-    // (excludes history push).
-    metrics_.recordE2ELatency(msg.rx_time, book_end);
+    // (excludes history push), split into queue wait and processing.
+    // Not recorded in the settle window after a (re)connect.
+    if (book_end - live_since_ >= cfg_.latency_settle)
+        metrics_.recordLatency(msg.rx_time, pop_time, book_end);
+    else
+        metrics_.incSettleExcluded();
     metrics_.incDeltaApplied();
 }
 
@@ -342,14 +350,14 @@ void SymbolEngine::onTick(Clock::time_point now)
     case State::Live: {
         if (feed_.closeCount() != close_count_at_connect_) {
             std::cerr << "[Engine] " << symbol_ << ": WebSocket closed unexpectedly. Triggering resync." << std::endl;
-            beginBootstrap(true, "connection closed");
+            beginBootstrap(true, ResyncReason::ConnectionClosed);
             return;
         }
         const int64_t silent_ns = toNs(now) - last_rx_ns_.load(std::memory_order_relaxed);
         if (silent_ns > std::chrono::duration_cast<std::chrono::nanoseconds>(cfg_.feed_stall_timeout).count()) {
             std::cerr << "[Engine] " << symbol_ << ": feed stalled: no WebSocket message for "
                       << silent_ns / 1'000'000 << " ms. Triggering resync." << std::endl;
-            beginBootstrap(true, "feed stalled");
+            beginBootstrap(true, ResyncReason::FeedStall);
         }
         return;
     }
@@ -400,7 +408,7 @@ void SymbolEngine::onTick(Clock::time_point now)
 
     case State::Backoff:
         if (now >= deadline_)
-            beginBootstrap(false, "retry");
+            beginBootstrap(false, ResyncReason::Validator);
         return;
 
     case State::Init:
@@ -453,7 +461,7 @@ void SymbolEngine::handleResult(std::unique_ptr<BootstrapResult> result)
             symbol_info_.tick_decimals = result->info.tick_decimals;
             symbol_info_.qty_decimals = result->info.qty_decimals;
             prefaultDeltaParser(symbol_info_.tick_decimals, symbol_info_.qty_decimals);
-            beginBootstrap(false, "startup");
+            beginBootstrap(false, ResyncReason::Validator);
         }
     } else if (state_.load(std::memory_order_relaxed) == State::AwaitSnapshot) {
         if (!result->ok)
@@ -464,12 +472,13 @@ void SymbolEngine::handleResult(std::unique_ptr<BootstrapResult> result)
     spare_result_ = std::move(result);
 }
 
-void SymbolEngine::beginBootstrap(bool is_resync, const char* reason)
+void SymbolEngine::beginBootstrap(bool is_resync, ResyncReason reason)
 {
     if (is_resync) {
-        std::cout << "[Engine] " << symbol_ << ": re-sync triggered (" << reason << "). Restarting bootstrap..." << std::endl;
+        std::cout << "[Engine] " << symbol_ << ": re-sync triggered (" << resyncReasonName(reason)
+                  << "). Restarting bootstrap..." << std::endl;
         resync_count_.fetch_add(1, std::memory_order_relaxed);
-        metrics_.incResyncTriggered();
+        metrics_.incResync(reason);
     }
     syncing_.store(true, std::memory_order_release);
     setInitialized(false);
@@ -532,6 +541,7 @@ void SymbolEngine::goLive()
 {
     // Feed is live as of now: restart the stall clock.
     last_rx_ns_.store(toNs(Clock::now()), std::memory_order_relaxed);
+    live_since_ = Clock::now();
     setState(State::Live);
     syncing_.store(false, std::memory_order_release);
     setInitialized(true);
@@ -543,6 +553,7 @@ void SymbolEngine::fail(const std::string& reason)
 {
     std::cerr << "[Bootstrap] " << symbol_ << ": " << reason
               << " Retrying in " << cfg_.retry_backoff.count() << " ms." << std::endl;
+    metrics_.incBootstrapFailure();
     flushQueue();
     queue_.resetDroppedCount();
     job_outstanding_ = false;  // an in-flight answer is discarded by its epoch
@@ -649,6 +660,12 @@ void SymbolEngine::declineFreezeRequest()
 // ---------------------------------------------------------------------
 void SymbolEngine::triggerResync()
 {
+    requestResync(ResyncReason::Validator);
+}
+
+void SymbolEngine::requestResync(ResyncReason reason)
+{
+    resync_reason_.store(reason, std::memory_order_release);
     resync_requested_.store(true, std::memory_order_release);
 }
 

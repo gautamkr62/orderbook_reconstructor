@@ -46,6 +46,12 @@ struct EngineConfig
     std::chrono::milliseconds rest_timeout{70'000};        // exchangeInfo / snapshot (REST client caps at ~65 s)
     std::chrono::milliseconds drain_timeout{5'000};        // wait for the bridging delta
     std::chrono::milliseconds retry_backoff{2'000};
+    // After every (re)connect, latency samples are not recorded for this long
+    // (counted as settle-excluded): the first frames include network backlog.
+    std::chrono::milliseconds latency_settle{5'000};
+    // Read the clock when the shard pops a frame, to split E2E into queue
+    // wait and processing. Off by default: one extra clock read per message.
+    bool stage_timing = false;
 };
 
 // ---------------------------------------------------------------------------
@@ -155,10 +161,11 @@ private:
     size_t pollDrain(size_t max_msgs);
     size_t pollInbox();
 
-    void processLiveDelta(const QueuedDelta& msg);
+    void processLiveDelta(const QueuedDelta& msg, Clock::time_point pop_time);
+    void requestResync(ResyncReason reason);
     void requestJob(BootstrapKind kind);
     void handleResult(std::unique_ptr<BootstrapResult> result);
-    void beginBootstrap(bool is_resync, const char* reason);
+    void beginBootstrap(bool is_resync, ResyncReason reason);
     void startConnect();
     void applySnapshotAndDrain(const BootstrapResult& result);
     void goLive();
@@ -187,6 +194,7 @@ private:
     std::atomic<bool> running_{true};
     std::atomic<bool> syncing_{true};             // true from start until live; again during every resync
     std::atomic<bool> resync_requested_{false};   // validator / engine
+    std::atomic<ResyncReason> resync_reason_{ResyncReason::Validator};  // why, for metrics
     std::atomic<uint64_t> lastAppliedSeq_{0};
     std::atomic<uint64_t> resync_count_{0};
     std::atomic<int64_t> last_rx_ns_{0};          // steady_clock ns of the last frame (IO thread)
@@ -215,7 +223,8 @@ private:
     uint64_t job_epoch_ = 0;
     uint64_t bootstrap_epoch_ = 0;
     std::unique_ptr<BootstrapResult> spare_result_;  // reused request: keeps its vectors' capacity
-    Clock::time_point last_tick_;                 // "now" for deadlines set inside poll()
+    Clock::time_point last_tick_;                 // last onTick() time
+    Clock::time_point live_since_;                // when the engine last went live (settle window)
     Clock::time_point deadline_;
     bool forced_close_ = false;
     uint64_t close_count_at_connect_ = 0;         // feed_.closeCount() when the current session started

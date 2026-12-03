@@ -40,6 +40,7 @@ public:
 
     int id() const { return cfg_.id; }
     int cpu() const { return cfg_.cpu; }
+    long tid() const { return tid_.load(std::memory_order_acquire); }  // Linux thread id (0 before start)
     const std::vector<SymbolEngine*>& engines() const { return engines_; }
 
 private:
@@ -48,5 +49,6 @@ private:
     ShardConfig cfg_;
     std::vector<SymbolEngine*> engines_;
     std::atomic<bool> running_{false};
+    std::atomic<long> tid_{0};
     std::thread thread_;
 };

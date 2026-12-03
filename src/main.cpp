@@ -8,6 +8,7 @@
 #include "engine/validator.hpp"
 #include "engine/diff_history_buffer.hpp"
 #include "utils/thread_affinity.hpp"
+#include "utils/timeseries_writer.hpp"
 
 #include <boost/asio.hpp>
 
@@ -17,6 +18,7 @@
 #include <csignal>
 #include <chrono>
 #include <fstream>
+#include <iomanip>
 #include <iostream>
 #include <memory>
 #include <set>
@@ -127,9 +129,10 @@ SymbolConfig getConfigForSymbol(const std::string& symbol) {
         };
     }
     if (symbol == "ETHUSDT") {
-        // High-frequency symbols – bigger windows, larger buffers
+        // High-frequency, but ~$3k with a 0.01 tick: the depth band is ~150k
+        // ticks per side, so 2M leaves ample slack (grows automatically).
         return {
-            20'000'000,      // window_size
+            2'000'000,       // window_size
             65'536,          // history_capacity (2 MB; ~1.8 h at 10 msg/s)
             1'000'000,       // history_level_capacity (16 MB; ~75 min of BTC @100ms)
             std::chrono::seconds(40),  // validator_interval
@@ -165,7 +168,7 @@ struct SymbolPipeline {
     std::unique_ptr<Validator> validator;
 
     SymbolPipeline(const std::string& sym, int shard_id, const SymbolConfig& cfg,
-                   boost::asio::io_context& ioc, SnapshotProvider& provider)
+                   boost::asio::io_context& ioc, SnapshotProvider& provider, bool stage_timing)
         : symbol(sym), shard(shard_id)
     {
         metrics = std::make_unique<MetricsCollector>(sym);
@@ -178,6 +181,7 @@ struct SymbolPipeline {
 
         EngineConfig ecfg;
         ecfg.frame_pool_buffers = cfg.frame_pool_buffers;
+        ecfg.stage_timing = stage_timing;
         engine = std::make_unique<SymbolEngine>(
             sym, *book, *queue, *history, *metrics, *feed, provider, ecfg);
 
@@ -198,6 +202,9 @@ struct Options {
     std::vector<std::vector<std::string>> shard_groups;  // shard id -> symbols
     std::vector<int> shard_cores = kDefaultShardCores;
     size_t max_msgs_per_turn = 8;
+    int report_interval_s = 60;  // metrics print + CSV row period
+    bool validator = true;       // --no-validator: measure without validation
+    bool stage_timing = false;   // --stage-timing: split E2E into queue wait / processing
 };
 
 void printUsage(const char* prog) {
@@ -209,7 +216,10 @@ void printUsage(const char* prog) {
         << "                             default: BTCUSDT (or the first symbol) alone on shard 0,\n"
         << "                             every other symbol on shard 1\n"
         << "  --shard-cores LIST         CPU per shard, e.g. 4,6 (default)\n"
-        << "  --max-msgs-per-turn N      messages per symbol per round-robin pass (default 8)\n";
+        << "  --max-msgs-per-turn N      messages per symbol per round-robin pass (default 8)\n"
+        << "  --report-interval SECONDS  metrics snapshot + CSV row period (default 60)\n"
+        << "  --no-validator             do not run the background validator\n"
+        << "  --stage-timing             also record queue wait / processing (+1 clock read per message)\n";
 }
 
 bool isNumber(const std::string& s) {
@@ -261,6 +271,15 @@ bool parseOptions(int argc, char* argv[], Options& opt) {
             if (!v) return false;
             if (!isNumber(v) || std::stoul(v) == 0) { std::cerr << "Invalid --max-msgs-per-turn\n"; return false; }
             opt.max_msgs_per_turn = std::stoul(v);
+        } else if (arg == "--report-interval") {
+            const char* v = next("--report-interval");
+            if (!v) return false;
+            if (!isNumber(v) || std::stoi(v) == 0) { std::cerr << "Invalid --report-interval\n"; return false; }
+            opt.report_interval_s = std::stoi(v);
+        } else if (arg == "--no-validator") {
+            opt.validator = false;
+        } else if (arg == "--stage-timing") {
+            opt.stage_timing = true;
         } else if (arg == "--help" || arg == "-h") {
             return false;
         } else if (arg.rfind("--", 0) == 0) {
@@ -363,7 +382,7 @@ int main(int argc, char* argv[]) {
     for (size_t shard_id = 0; shard_id < opt.shard_groups.size(); ++shard_id)
         for (const auto& sym : opt.shard_groups[shard_id])
             pipelines.push_back(std::make_unique<SymbolPipeline>(
-                sym, static_cast<int>(shard_id), getConfigForSymbol(sym), ioc, bootstrap_worker));
+                sym, static_cast<int>(shard_id), getConfigForSymbol(sym), ioc, bootstrap_worker, opt.stage_timing));
 
     // -------------------------------------------------------------------------
     // Shards: a few pinned threads, each owning several symbols
@@ -443,9 +462,13 @@ int main(int argc, char* argv[]) {
     // One validator thread for every symbol
     // -------------------------------------------------------------------------
     ValidatorService validator_service;
-    for (auto& p : pipelines)
-        validator_service.add(p->validator.get());
-    validator_service.start();
+    if (opt.validator) {
+        for (auto& p : pipelines)
+            validator_service.add(p->validator.get());
+        validator_service.start();
+    } else {
+        std::cout << "[Main] Validator disabled (--no-validator).\n";
+    }
 
     // -------------------------------------------------------------------------
     // One metrics thread for every symbol
@@ -455,17 +478,29 @@ int main(int argc, char* argv[]) {
     const auto warmup = opt.benchmark_mode
         ? std::min(std::chrono::seconds(60), std::chrono::seconds(opt.benchmark_duration / 4))
         : std::chrono::seconds(60);
-    std::thread metrics_thread([&pipelines, warmup]() {
+    const auto report_every = std::chrono::seconds(opt.report_interval_s);
+    std::thread metrics_thread([&pipelines, &shards, warmup, start_time, report_every]() {
         for (auto& p : pipelines)
             p->metrics->startBenchmark(warmup);
 
-        // Dump every 60 s, but poll shutdown often so join() doesn't stall.
-        auto next_dump = std::chrono::steady_clock::now() + std::chrono::seconds(60);
+        // Per-minute CSV time series, one file per symbol (this thread only).
+        std::vector<TimeseriesWriter> series(pipelines.size());
+        for (size_t i = 0; i < pipelines.size(); ++i)
+            series[i].open(pipelines[i]->symbol);
+
+        // Dump every report interval, but poll shutdown often so join() does not stall.
+        auto next_dump = std::chrono::steady_clock::now() + report_every;
         while (!g_shutdown_requested.load(std::memory_order_acquire)) {
             std::this_thread::sleep_for(std::chrono::milliseconds(200));
             if (std::chrono::steady_clock::now() < next_dump)
                 continue;
-            next_dump += std::chrono::seconds(60);
+            next_dump += report_every;
+
+            for (size_t i = 0; i < pipelines.size(); ++i) {
+                const auto& p = *pipelines[i];
+                const auto& sh = *shards[static_cast<size_t>(p.shard)];
+                series[i].row(p.symbol, p.shard, p.engine->isLive(), *p.metrics, sh.tid(), sh.cpu(), start_time);
+            }
 
             for (auto& p : pipelines) {
                 p->metrics->printSnapshot();

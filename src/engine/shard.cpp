@@ -3,6 +3,10 @@
 #include "utils/thread_affinity.hpp"
 
 #include <chrono>
+#if defined(__linux__)
+#include <sys/syscall.h>
+#include <unistd.h>
+#endif
 #include <exception>
 #include <iostream>
 
@@ -38,6 +42,9 @@ void Shard::join()
 
 void Shard::run()
 {
+#if defined(__linux__)
+    tid_.store(syscall(SYS_gettid), std::memory_order_release);
+#endif
     if (cfg_.cpu >= 0)
         pinAndPrioritize("Shard " + std::to_string(cfg_.id), cfg_.cpu, SCHED_FIFO, 80);
 

@@ -134,6 +134,31 @@ add_executable(bench_latency
 target_link_libraries(bench_latency simdjson::simdjson Threads::Threads)
 target_compile_options(bench_latency PRIVATE -O3)
 
+add_executable(mem_probe
+    benchmarks/mem_probe.cpp
+    src/engine/delta_parser.cpp
+    src/engine/apply_delta.cpp
+    src/engine/snapshot_parser.cpp
+    src/orderbook/orderbook.cpp
+    src/utils/price_parser.cpp
+)
+target_link_libraries(mem_probe simdjson::simdjson)
+target_compile_options(mem_probe PRIVATE -O3)
+
+add_executable(bench_throughput
+    benchmarks/bench_throughput.cpp
+    src/engine/symbol_engine.cpp
+    src/engine/shard.cpp
+    src/engine/snapshot_parser.cpp
+    src/engine/delta_parser.cpp
+    src/engine/apply_delta.cpp
+    src/engine/diff_history_buffer.cpp
+    src/orderbook/orderbook.cpp
+    src/utils/price_parser.cpp
+)
+target_link_libraries(bench_throughput simdjson::simdjson Threads::Threads)
+target_compile_options(bench_throughput PRIVATE -O3)
+
 # ---------------------------------------------------------------------
 # 7. Windows-specific
 # ---------------------------------------------------------------------

@@ -26,6 +26,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <fstream>
 #include <iostream>
 #include <sstream>
@@ -49,8 +50,8 @@ struct Corpus {
 };
 
 const Corpus kCorpora[] = {
-    {"BTCUSDT  @depth@100ms", "btcusdt_snapshot.json",  "btcusdt_depth_100ms.jsonl",   2, 5, 20'000'000},
-    {"BTCUSDT  @depth      ", "btcusdt_snapshot.json",  "btcusdt_depth_1000ms.jsonl",  2, 5, 20'000'000},
+    {"BTCUSDT  @depth@100ms", "btcusdt_snapshot.json",  "btcusdt_depth_100ms.jsonl",   2, 5, 10'000'000},
+    {"BTCUSDT  @depth      ", "btcusdt_snapshot.json",  "btcusdt_depth_1000ms.jsonl",  2, 5, 10'000'000},
     {"DOGEUSDT @depth@100ms", "dogeusdt_snapshot.json", "dogeusdt_depth_100ms.jsonl",  5, 0, 1'000'000},
     {"DOGEUSDT @depth      ", "dogeusdt_snapshot.json", "dogeusdt_depth_1000ms.jsonl", 5, 0, 1'000'000},
 };
@@ -127,7 +128,7 @@ void evictCaches() {
     g_sink = g_sink + s;
 }
 
-struct Dist { double p50 = 0, p99 = 0, mean = 0; };
+struct Dist { double p50 = 0, p99 = 0, p999 = 0, max = 0, mean = 0; };
 Dist dist(std::vector<int64_t> v) {
     if (v.empty()) return {};
     std::sort(v.begin(), v.end());
@@ -135,6 +136,8 @@ Dist dist(std::vector<int64_t> v) {
     for (auto x : v) sum += static_cast<double>(x);
     return {static_cast<double>(v[v.size() / 2]),
             static_cast<double>(v[std::min(v.size() - 1, v.size() * 99 / 100)]),
+            static_cast<double>(v[std::min(v.size() - 1, v.size() * 999 / 1000)]),
+            static_cast<double>(v.back()),
             sum / static_cast<double>(v.size())};
 }
 
@@ -142,8 +145,8 @@ struct StageSamples { std::vector<int64_t> parse, apply, push, total; };
 
 void printRow(const char* stage, const std::vector<int64_t>& warm, const std::vector<int64_t>& cold, double levels) {
     const Dist w = dist(warm), c = dist(cold);
-    std::printf("  %-8s | %8.0f %8.0f %8.0f | %8.0f %8.0f | %7.1f\n",
-                stage, w.p50, w.p99, w.mean, c.p50, c.p99, w.mean / levels);
+    std::printf("  %-8s | %8.0f %8.0f %8.0f %8.0f %8.0f | %8.0f %8.0f %8.0f %8.0f | %7.1f\n",
+                stage, w.p50, w.p99, w.p999, w.max, w.mean, c.p50, c.p99, c.p999, c.max, w.mean / levels);
 }
 
 void runCorpus(const Corpus& c, const std::string& dir, int warm_reps) {
@@ -228,10 +231,13 @@ void runCorpus(const Corpus& c, const std::string& dir, int warm_reps) {
     for (size_t i : live) step(i, discard);  // warm-up pass
     for (int r = 0; r < warm_reps; ++r)
         for (size_t i : live) step(i, warm);
-    book = makeBook();
+    // Cold pass on a fresh book by default (includes first-touch page faults of
+    // the lazily mapped window); BENCH_STEADY_COLD=1 keeps the warmed book, as
+    // a live book is after its first minutes.
+    if (!std::getenv("BENCH_STEADY_COLD")) book = makeBook();
     for (size_t i : live) { evictCaches(); step(i, cold); }
 
-    std::printf("  stage    |  warm p50      p99     mean |  cold p50      p99 | ns/level (warm mean)\n");
+    std::printf("  stage    |  warm p50      p99    p99.9      max     mean |  cold p50      p99    p99.9      max | ns/level (warm mean)\n");
     printRow("parse", warm.parse, cold.parse, levels);
     printRow("apply", warm.apply, cold.apply, levels);
     printRow("history", warm.push, cold.push, levels);

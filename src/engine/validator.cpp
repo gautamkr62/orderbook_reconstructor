@@ -95,6 +95,7 @@ bool Validator::performValidation()
     }
 
     std::cout << "[Validator] " << engine_.symbol() << ": starting validation cycle..." << std::endl;
+    cycle_skipped_ = false;
 
     auto runAttempt =
         [&](std::string &mismatch_details,
@@ -109,7 +110,6 @@ bool Validator::performValidation()
         if (!buildShadowBook(shadow_result))
         {
             updateTimestamp();
-            metrics_.incValidationMismatch();
             return false;
         }
 
@@ -123,7 +123,6 @@ bool Validator::performValidation()
         if (!freeze(F, frozen_bids, frozen_asks, known_bid_floor, known_ask_ceiling))
         {
             updateTimestamp();
-            metrics_.incValidationMismatch();
             return false;
         }
 
@@ -163,7 +162,6 @@ bool Validator::performValidation()
                 if (!freeze(F, frozen_bids, frozen_asks, known_bid_floor, known_ask_ceiling))
                 {
                     updateTimestamp();
-                    metrics_.incValidationMismatch();
                     return false;
                 }
 
@@ -174,7 +172,7 @@ bool Validator::performValidation()
                     std::cout << "[Validator] Live book still behind snapshot (F=" << F
                               << " < S=" << S << "). Skipping this round." << std::endl;
                     updateTimestamp();
-                    metrics_.incValidationSkipped();
+                    cycle_skipped_ = true;
                     return false;
                 }
                 // Now F >= S, proceed with replay and comparison.
@@ -194,14 +192,14 @@ bool Validator::performValidation()
                         consecutive_large_gap_ = 0;   // reset after triggering resync
                         engine_.triggerResync();
                         updateTimestamp();
-                        metrics_.incValidationSkipped();
-                        return true;   // resync will happen asynchronously; skip this round
+                        cycle_skipped_ = true;
+                        return false;  // resync will happen asynchronously; skip this round
                     }
 
                     std::cout << "[Validator] Large gap detected: " << gap << ". Skipping this round." << std::endl;
                     updateTimestamp();
-                    metrics_.incValidationSkipped();
-                    return true;
+                    cycle_skipped_ = true;
+                    return false;
                 }
         }
 
@@ -209,7 +207,6 @@ bool Validator::performValidation()
         if (!replayHistory(S, F, *shadow_result.book))
         {
             updateTimestamp();
-            metrics_.incValidationMismatch();
             return false;
         }
 
@@ -258,6 +255,18 @@ bool Validator::performValidation()
         compared.worst_bid_price = std::max(compared.worst_bid_price, known_bid_floor);
         compared.worst_ask_price = std::min(compared.worst_ask_price, known_ask_ceiling);
 
+        // The book intentionally does not add NEW levels further than
+        // MAX_DEPTH_RATIO from the best price, so compare only that band.
+        if (!frozen_bids.empty() && !frozen_asks.empty()) {
+            const double r = OrderBook::MAX_DEPTH_RATIO;
+            const int64_t best_bid = frozen_bids.front().first;
+            const int64_t best_ask = frozen_asks.front().first;
+            compared.worst_bid_price = std::max(compared.worst_bid_price,
+                best_bid - static_cast<int64_t>(static_cast<double>(best_bid) * r));
+            compared.worst_ask_price = std::min(compared.worst_ask_price,
+                best_ask + static_cast<int64_t>(static_cast<double>(best_ask) * r));
+        }
+
         bool passed = compareBooks(
             shadow_bids,
             shadow_asks,
@@ -274,7 +283,6 @@ bool Validator::performValidation()
             std::cout << "[Validator] Validation PASSED "
                       << "(tail drift: bid=" << bid_tail_drift
                       << ", ask=" << ask_tail_drift << ")" << std::endl;
-            metrics_.incValidationSuccess();
         }
         else
         {
@@ -291,7 +299,13 @@ bool Validator::performValidation()
 
     if (runAttempt(mismatch_details_1, snapshot_ahead_1, completed_1))
     {
+        metrics_.incValidationSuccess();
         return true;
+    }
+    if (cycle_skipped_)
+    {
+        metrics_.incValidationSkipped();  // not comparable this round; no retry
+        return false;
     }
     const bool attempt1_genuine_failure = completed_1;
 
@@ -322,6 +336,7 @@ bool Validator::performValidation()
                       << std::endl;
         }
         std::cout << "[Validator] Retry PASSED." << std::endl;
+        metrics_.incValidationSuccess();
         return true;
     }
     const bool attempt2_genuine_failure = completed_2;
@@ -329,6 +344,10 @@ bool Validator::performValidation()
     // ---- Neither attempt completed with a genuine failure => pure abort ----
     if (!attempt1_genuine_failure && !attempt2_genuine_failure)
     {
+        if (cycle_skipped_)
+            metrics_.incValidationSkipped();
+        else
+            metrics_.incValidationAborted();  // REST / freeze / history unavailable
         std::cout << "[Validator] Validation skipped (no attempt completed "
                      "-- snapshot-ahead or transient failure). No resync."
                   << std::endl;

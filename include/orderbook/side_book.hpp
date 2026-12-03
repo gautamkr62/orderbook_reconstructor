@@ -1,6 +1,7 @@
 #pragma once
 
 #include "price_level.hpp"
+#include "zeroed_allocator.hpp"
 #include <cstdint>
 #include <vector>
 #include <algorithm>
@@ -26,9 +27,10 @@ public:
     struct Window {
         int64_t base_tick = 0;
         size_t  size      = 0;
-        std::vector<PriceLevel> levels; // flat array; index == relative tick
-        std::vector<uint64_t>   bitmap; // one bit per level slot
-        std::vector<uint64_t> summary;
+        // Zero pages on demand: only the slots the book touches become resident.
+        std::vector<PriceLevel, ZeroedAllocator<PriceLevel>> levels; // flat array; index == relative tick
+        std::vector<uint64_t, ZeroedAllocator<uint64_t>>     bitmap; // one bit per level slot
+        std::vector<uint64_t, ZeroedAllocator<uint64_t>>     summary; // one bit per non-empty bitmap word
     };
 
     // Hysteresis: keep 10 % margin around the active range on each side,
@@ -59,6 +61,12 @@ public:
     const Window& getWindow()   const { return window; }
 
     bool isInBounds    (int64_t abs_tick) const;
+    // Is there a resting quantity at this tick?
+    bool hasLevel(int64_t abs_tick) const {
+        const int64_t rel = abs_tick - window.base_tick;
+        return rel >= 0 && rel < static_cast<int64_t>(window.levels.size()) &&
+               window.levels[static_cast<size_t>(rel)].quantity != 0;
+    }
     bool shouldRecenter(int64_t abs_tick) const;
 
     void recalcBest();
@@ -89,6 +97,11 @@ private:
     // Zero every active level, bitmap word and summary word in O(active),
     // walking the summary instead of the whole window.
     void clearActive();
+
+    // Make the depth-filter band resident (see prefaultAroundBest). Matches
+    // OrderBook::MAX_DEPTH_RATIO: updates beyond it are rejected anyway.
+    static constexpr double kPrefaultBandRatio = 0.50;
+    void prefaultAroundBest();
 
     int64_t findBestRelative() const;
     int64_t findMinRelative() const;
@@ -123,9 +136,9 @@ void SideBook<S>::init(int64_t mid_tick, size_t window_size) {
     window.base_tick = mid_tick - static_cast<int64_t>(window_size / 2);
     if (window.base_tick < 0) window.base_tick = 0;
 
-    window.levels.assign(window.size, PriceLevel{});
-    window.bitmap.assign(bitmapWords(window.size), 0ULL);  // FIX: use bitmapWords()
-    window.summary.assign((window.bitmap.size() >> 6) + 1, 0);
+    assignZeroed(window.levels, window.size);
+    assignZeroed(window.bitmap, bitmapWords(window.size));
+    assignZeroed(window.summary, (window.bitmap.size() >> 6) + 1);
 
 
     best_abs_tick = -1;
@@ -462,16 +475,9 @@ template<Side S>
     new_window.base_tick = new_base;
     new_window.size      = static_cast<size_t>(new_size);
 
-    new_window.levels.assign(
-        new_window.size,
-        PriceLevel{}
-    );
-
-    new_window.bitmap.assign(
-        bitmapWords(new_window.size),
-        0ULL
-    );
-    new_window.summary.assign((new_window.bitmap.size() + 63) / 64, 0ULL);
+    assignZeroed(new_window.levels, new_window.size);
+    assignZeroed(new_window.bitmap, bitmapWords(new_window.size));
+    assignZeroed(new_window.summary, (new_window.bitmap.size() + 63) / 64);
 
     // ---------------------------------------------------------------
     // Copy existing active levels into the new coordinate system.
@@ -721,9 +727,9 @@ void SideBook<S>::applySnapshot(const std::pair<int64_t, uint64_t>* data, size_t
 
     if (window.levels.size() < static_cast<size_t>(needed)) {
         window.size = static_cast<size_t>(needed);
-        window.levels.assign(window.size, PriceLevel{});
-        window.bitmap.assign(bitmapWords(window.size), 0ULL);
-        window.summary.assign((window.bitmap.size() + 63) / 64, 0ULL);
+        assignZeroed(window.levels, window.size);
+        assignZeroed(window.bitmap, bitmapWords(window.size));
+        assignZeroed(window.summary, (window.bitmap.size() + 63) / 64);
     } else {
         // Every slot is zero after clearActive(): rebasing is just a new origin.
         window.size = window.levels.size();
@@ -752,6 +758,50 @@ void SideBook<S>::applySnapshot(const std::pair<int64_t, uint64_t>* data, size_t
         }
     }
     best_abs_tick = bestAbsTick();
+    prefaultAroundBest();
+}
+
+// The window's memory is mapped lazily (ZeroedAllocator, huge-page advised):
+// a page becomes resident on its first write, and a first write into a fresh
+// 2 MB huge page costs ~170 us (the kernel zeroes it) on the owning shard.
+// So the snapshot makes every page of the depth-filter band resident now:
+// every update the book can accept lands inside that band (further ones are
+// rejected), so no live message ever takes a page fault. Bids: [best x
+// (1 - ratio), best + slack]; asks: [best - slack, best x (1 + ratio)].
+// Pages already resident (a resync) cost only the touch loop.
+template<Side S>
+void SideBook<S>::prefaultAroundBest()
+{
+    const int64_t best = bestAbsTick();
+    if (best <= 0 || window.levels.empty())
+        return;
+    const int64_t band = static_cast<int64_t>(static_cast<double>(best) * kPrefaultBandRatio);
+    const int64_t slack = std::max<int64_t>(4096, best / 100);
+    int64_t lo_tick, hi_tick;
+    if constexpr (S == Side::Bid) { lo_tick = best - band; hi_tick = best + slack; }
+    else                          { lo_tick = best - slack; hi_tick = best + band; }
+
+    const int64_t lo = std::max<int64_t>(lo_tick - window.base_tick, 0);
+    const int64_t hi = std::min<int64_t>(hi_tick - window.base_tick, static_cast<int64_t>(window.levels.size()) - 1);
+    if (lo > hi)
+        return;
+
+    constexpr size_t kLevelsPerPage = 4096 / sizeof(PriceLevel);
+    for (int64_t i = lo; i <= hi; i += static_cast<int64_t>(kLevelsPerPage)) {
+        volatile uint64_t* q = &window.levels[static_cast<size_t>(i)].quantity;
+        *q = *q;  // same value; the write makes the page resident
+    }
+    constexpr size_t kWordsPerPage = 4096 / sizeof(uint64_t);
+    const size_t w_hi = std::min(static_cast<size_t>(hi) >> 6, window.bitmap.size() - 1);
+    for (size_t w = static_cast<size_t>(lo) >> 6; w <= w_hi; w += kWordsPerPage) {
+        volatile uint64_t* b = &window.bitmap[w];
+        *b = *b;
+    }
+    // The summary is small (one bit per bitmap word): touch all of it.
+    for (size_t w = 0; w < window.summary.size(); w += kWordsPerPage) {
+        volatile uint64_t* b = &window.summary[w];
+        *b = *b;
+    }
 }
 // ---------------------------------------------------------------------------
 

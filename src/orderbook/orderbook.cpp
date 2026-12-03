@@ -54,8 +54,11 @@ void OrderBook::applySnapshot(const std::vector<std::pair<int64_t, uint64_t>>& b
 // ---------------------------------------------------------------------
 
 void OrderBook::updateBid(int64_t tick, uint64_t qty) {
-    if (qty > 0 && !acceptsBid(tick))
-        return;  // further than MAX_DEPTH_RATIO from the best bid
+    // The depth filter applies to NEW levels only: an existing level (e.g. a
+    // deep one from the snapshot) must keep receiving its updates, or its
+    // quantity freezes at the snapshot value.
+    if (qty > 0 && !acceptsBid(tick) && !bids.hasLevel(tick))
+        return;  // new level further than MAX_DEPTH_RATIO from the best bid
     bids.updateLevel(tick, qty);
 }
 
@@ -63,8 +66,8 @@ void OrderBook::updateAsk(int64_t tick, uint64_t qty) {
     // std::cout << "[Ask] tick=" << abs_tick
         // << " qty=" << quantity << '\n';
 
-    if (qty > 0 && !acceptsAsk(tick))
-        return;  // further than MAX_DEPTH_RATIO from the best ask
+    if (qty > 0 && !acceptsAsk(tick) && !asks.hasLevel(tick))
+        return;  // new level further than MAX_DEPTH_RATIO from the best ask
     asks.updateLevel(tick, qty);
 }
 
