@@ -95,3 +95,8 @@ Reconciler::run()
 // appear in the REST snapshot. Deltas affecting those levels
 // may later influence the visible book, which cannot be
 // validated using this mechanism.
+
+
+
+// Don't pass anything in init of sidebook
+// pass it through applysnapshot, which is called in bootstrap of reconciler. 

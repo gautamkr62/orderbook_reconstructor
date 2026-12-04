@@ -1,1 +1,9 @@
 build/
+build-*/
+runs/
+perf.data*
+overnight.out
+snapshots.txt
+*_benchmark.txt
+*_metrics.txt
+*_timeseries.csv

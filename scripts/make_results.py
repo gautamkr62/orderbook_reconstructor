@@ -178,21 +178,37 @@ P("## Main run: BTCUSDT (shard 0) + ETHUSDT, SOLUSDT, DOGEUSDT (shard 1)\n")
 main_syms = ["BTCUSDT", "ETHUSDT", "SOLUSDT", "DOGEUSDT"]
 totals = {"val": 0, "passed": 0, "mismatch": 0, "aborted": 0, "resyncs": 0}
 hours = 0.0
-P("| Symbol | Hours | Deltas | E2E p50 / p99 / p99.9 / max | Validations passed / mismatch / aborted / skipped | Success rate | Resyncs (reasons) | Dropped frames | Pool fallbacks |")
+outages = []
+P("| Symbol | Live hours (of run) | Deltas | E2E p50 / p99 / p99.9 / max | Validations passed / mismatch / aborted / skipped | Success rate | Resyncs (reasons) | Dropped frames | Pool fallbacks |")
 P("|---|---|---|---|---|---|---|---|---|")
 for s in main_syms:
     b = bench_file("main", s)
     if not b:
         P(f"| {s} | n/a | | | | | | | |")
         continue
-    hours = max(hours, b["duration_s"] / 3600)
+    ts = timeseries("main", s)
+    live_h = sum(1 for r in ts if r["live"] == "1") / 60.0 if ts else b["duration_s"] / 3600
+    hours = max(hours, live_h)
     comp = (b["passed"] or 0) + (b["mismatch"] or 0)
     rate = 100.0 * (b["passed"] or 0) / comp if comp else 0.0
     for k in ("passed", "mismatch", "aborted", "resyncs"):
         totals[k] += b[k] or 0
-    P(f"| {s} | {b['duration_s'] / 3600:.2f} | {b['deltas']:,} | {fmt_lat(b['e2e'])} | "
+    offline = []
+    for i, r in enumerate(ts):
+        if r["live"] == "0" and (i == 0 or ts[i - 1]["live"] == "1"):
+            offline.append([r["unix_ts"], r["unix_ts"]])
+        elif r["live"] == "0" and offline:
+            offline[-1][1] = r["unix_ts"]
+    if offline:
+        outages.append((s, offline, ts[-1]["boot_failures"]))
+    P(f"| {s} | {live_h:.2f} (of {b['duration_s'] / 3600:.2f}) | {b['deltas']:,} | {fmt_lat(b['e2e'])} | "
       f"{b['passed']} / {b['mismatch']} / {b['aborted']} / {b['skipped']} | {rate:.1f}% | "
       f"{b['resyncs']} ({b['resync_reasons']}) | {b['dropped']} | {b['pool_fallback']} |")
+
+import time as _t
+for s, off, bf in outages:
+    spans = ", ".join(f"{_t.strftime('%H:%M', _t.localtime(int(a)))}-{_t.strftime('%H:%M', _t.localtime(int(b)))}" for a, b in off)
+    P(f"- {s} offline (not live) during {spans}; {bf} bootstrap attempts failed, recovered automatically without restart")
 
 rss = rss_series("main")
 if rss:
@@ -238,7 +254,7 @@ P(r"\item Ensured correctness via U/u-sequenced snapshot bootstrap, gap-triggere
 if old_m and new_m:
     P(rf"\item Cut receive-to-book latency {old_m['p50']:.1f}/{old_m['p99']:.0f}$\rightarrow${new_m['p50']:.1f}/{new_m['p99']:.0f}\,$\mu$s (p50/p99) via allocation-free hot path, fixed-point parsing \& O(active) bitmap")
 if btc and btc["e2e"]:
-    P(rf"\item Sustained a {int(hours)}-hour live run with {comp} validations ({rate:.1f}\% passed), {totals['resyncs']} auto-recoveries; BTC p99.9 {btc['e2e']['p999']:.0f}\,$\mu$s")
+    P(rf"\item Sustained a {hours:.1f}-hour live run with {comp} validations ({rate:.1f}\% passed), {totals['resyncs']} auto-recoveries; BTC p99.9 {btc['e2e']['p999']:.0f}\,$\mu$s")
 P("```")
 P("\nCheck each line against the tables before using it; the generator does not judge whether a number is good.")
 

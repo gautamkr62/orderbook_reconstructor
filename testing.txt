@@ -1,9 +1,19 @@
-Unit tests for core data structures.
+Testing
 
-Integration tests with recorded data.
+Maintained:
+- tests/test_shard.cpp (GoogleTest, target test_shard): 10 tests of SymbolEngine
+  and Shard with fake feeds and snapshot providers (bootstrap, gaps, overflow,
+  resync isolation, freeze, retries, shutdown). Also run under ThreadSanitizer.
 
-Performance benchmarks.
+Benchmarks on recorded data (benchmarks/data):
+- bench_latency: replay latency per stage (parse, apply, history), warm and cold
+- bench_throughput: messages per second through one shard, 1-8 symbols
+- mem_probe: book memory after construction, snapshot, replay and resync
 
-Validation harness for continuous testing.
+Live:
+- scripts/overnight_benchmark.sh: offline benchmarks, live A/B against a
+  baseline binary, validator cost, a long multi-symbol run and a live
+  ThreadSanitizer run; scripts/make_results.py writes results.md.
 
-
+Not built: the older unit tests in tests/ (test_orderbook, test_sidebook, ...)
+predate the current book code and need porting.
