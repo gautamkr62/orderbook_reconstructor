@@ -14,7 +14,7 @@ Maintain a correct L2 (price → quantity) book for several Binance spot symbols
 from a REST snapshot plus the `@depth@100ms` WebSocket diff stream, with:
 
 - **Low and predictable latency** from receiving a frame to the book being
-  updated (receive-to-book), at p99 and p99.9, not just p50.
+  updated (frame-to-book), at p99 and p99.9, not just p50.
 - **Provable correctness**: the live book is regularly compared against an
   independent reconstruction from a fresh exchange snapshot.
 - **Unattended recovery** from gaps, dropped frames, stalls and network
@@ -261,7 +261,7 @@ remove it.
 
 [metrics.hpp](include/utils/metrics.hpp)
 
-- **What is timed:** receive-to-book only, from `rx_time` (the IO thread has the
+- **What is timed:** frame-to-book only, from `rx_time` (the IO thread has the
   decoded frame) to the book being updated on the shard. TLS, kernel and the
   network are outside the measurement by design.
 - **Log-linear histogram** for the whole run in fixed memory (about 3% bucket
