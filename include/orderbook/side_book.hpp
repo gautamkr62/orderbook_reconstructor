@@ -419,9 +419,9 @@ void SideBook<S>::prepareRange(int64_t required_lo, int64_t required_hi)
     const int64_t window_end =
         window.base_tick + static_cast<int64_t>(window.size);
 
-    if (window.size != 0 &&
-        required_lo >= window.base_tick &&
-        required_hi < window_end) [[likely]] {
+    if (__builtin_expect(window.size != 0 &&
+                         required_lo >= window.base_tick &&
+                         required_hi < window_end, 1)) {
         return;
     }
     rebuildWindow(required_lo, required_hi);

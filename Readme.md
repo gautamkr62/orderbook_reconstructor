@@ -1,7 +1,7 @@
 # Order Book Reconstructor
 
 A low-latency, self-validating L2 order-book engine for Binance spot markets,
-written in C++20. It rebuilds the price-level book for several symbols from REST
+written in C++17. It rebuilds the price-level book for several symbols from REST
 snapshots and the WebSocket diff stream, checks the book against fresh exchange
 snapshots while running, and recovers from gaps and outages on its own.
 
@@ -91,7 +91,7 @@ Tested on Ubuntu (x86-64) with GCC 15. The build also supports macOS; CPU pinnin
 is Linux-only.
 
 ```bash
-# 1. Prerequisites: C++20 compiler, CMake 3.15+, Boost headers, OpenSSL
+# 1. Prerequisites: C++17 compiler (GCC 9+ / Clang 10+), CMake 3.15+, Boost headers, OpenSSL
 sudo apt update
 sudo apt install -y build-essential cmake git libboost-dev libssl-dev
 
